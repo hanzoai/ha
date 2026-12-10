@@ -1,0 +1,158 @@
+// Copyright 2025-2026 Hanzo AI Inc. All Rights Reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+
+package quasarha
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"testing"
+
+	"github.com/hanzoai/ha"
+	"github.com/hanzoai/ha/topology"
+)
+
+func makeLocalVoters(t *testing.T, n int) ([]*LocalVoter, []VoterSigner) {
+	t.Helper()
+	locals := make([]*LocalVoter, n)
+	signers := make([]VoterSigner, n)
+	for i := 0; i < n; i++ {
+		v, err := GenerateVoter(fmt.Sprintf("node-%d", i+1), fmt.Sprintf("domain-%d", i+1), 1)
+		if err != nil {
+			t.Fatalf("GenerateVoter(%d): %v", i+1, err)
+		}
+		locals[i] = v
+		signers[i] = v
+	}
+	return locals, signers
+}
+
+func TestQuasarCFT3CertifiesAndFailsClosedOnQuorumLoss(t *testing.T) {
+	locals, signers := makeLocalVoters(t, 3)
+	auth, err := NewAuthority(AuthorityConfig{
+		Domain:  DomainDataSQL,
+		Profile: topology.ProfileCFT3,
+		Voters:  signers,
+	})
+	if err != nil {
+		t.Fatalf("NewAuthority(CFT3): %v", err)
+	}
+
+	ctx := context.Background()
+	l1 := ha.Lease{Key: "/hanzo/ha/pg/writer", Owner: ha.Member{ID: "evo", Addr: "10.0.0.1:5432"}, Round: 1}
+
+	// All 3 voters online -> valid ML-DSA-65 Quasar cert.
+	cert, err := auth.CertifyLease(ctx, l1)
+	if err != nil {
+		t.Fatalf("CertifyLease(3/3): %v", err)
+	}
+	if err := auth.VerifyLeaseCert(cert); err != nil {
+		t.Fatalf("VerifyLeaseCert(3/3): %v", err)
+	}
+	if len(cert.FinalityDigest) != 32 {
+		t.Fatalf("expected 32-byte QuasarFinalityMessage digest, got %d", len(cert.FinalityDigest))
+	}
+
+	// 1 voter partitioned (2/3 CFT quorum still held) -> still certifies cleanly.
+	locals[2].SetOnline(false)
+	l2 := ha.Lease{Key: "/hanzo/ha/pg/writer", Owner: ha.Member{ID: "dgx", Addr: "10.0.0.2:5432"}, Round: 2}
+	cert2, err := auth.CertifyLease(ctx, l2)
+	if err != nil {
+		t.Fatalf("CertifyLease(2/3): %v", err)
+	}
+	if err := auth.VerifyLeaseCert(cert2); err != nil {
+		t.Fatalf("VerifyLeaseCert(2/3): %v", err)
+	}
+
+	// 2 voters partitioned (1/3 < 2/3) -> MUST FAIL CLOSED.
+	locals[1].SetOnline(false)
+	_, err = auth.CertifyLease(ctx, ha.Lease{Key: "/hanzo/ha/pg/writer", Owner: ha.Member{ID: "evo"}, Round: 3})
+	if !errors.Is(err, ErrQuorumNotReached) {
+		t.Fatalf("expected ErrQuorumNotReached with 1/3 voters, got %v", err)
+	}
+}
+
+func TestQuasarHIP0125BFT7FinalityAndDomainIsolation(t *testing.T) {
+	// HIP-0125: 7 independent voters across 7 fault domains, Q=5/7 BFT finality (tolerates f=2).
+	locals, signers := makeLocalVoters(t, 7)
+	chainAuth, err := NewAuthority(AuthorityConfig{
+		Domain:  DomainChain,
+		Profile: topology.ProfileBFT7HIP0125,
+		Voters:  signers,
+	})
+	if err != nil {
+		t.Fatalf("NewAuthority(HIP-0125): %v", err)
+	}
+	kvAuth, err := NewAuthority(AuthorityConfig{
+		Domain:  DomainDataKV,
+		Profile: topology.ProfileBFT7HIP0125,
+		Voters:  signers,
+	})
+	if err != nil {
+		t.Fatalf("NewAuthority(KV): %v", err)
+	}
+
+	ctx := context.Background()
+	// Lose 2 voters (5/7 remaining) -> still meets HIP-0125 BFT quorum!
+	locals[5].SetOnline(false)
+	locals[6].SetOnline(false)
+
+	lease := ha.Lease{Key: "hanzod/validator-epoch", Owner: ha.Member{ID: "node-1", Addr: "10.0.0.1:9650"}, Round: 7}
+	cert, err := chainAuth.CertifyLease(ctx, lease)
+	if err != nil {
+		t.Fatalf("CertifyLease(5/7 HIP-0125): %v", err)
+	}
+	if err := chainAuth.VerifyLeaseCert(cert); err != nil {
+		t.Fatalf("VerifyLeaseCert(5/7): %v", err)
+	}
+
+	// Cross-domain replay protection: a DomainChain cert MUST NOT verify under DomainDataKV.
+	if err := kvAuth.VerifyLeaseCert(cert); !errors.Is(err, ErrCertInvalid) {
+		t.Fatalf("expected ErrCertInvalid on cross-domain replay, got %v", err)
+	}
+
+	// Tampering with lease owner or epoch MUST fail verification.
+	tampered := *cert
+	tampered.Lease.Owner.ID = "evil-node"
+	if err := chainAuth.VerifyLeaseCert(&tampered); !errors.Is(err, ErrCertInvalid) {
+		t.Fatalf("expected ErrCertInvalid on tampered owner, got %v", err)
+	}
+
+	// Lose a 3rd voter (4/7 < 5/7) -> MUST FAIL CLOSED.
+	locals[4].SetOnline(false)
+	if _, err := chainAuth.CertifyLease(ctx, lease); !errors.Is(err, ErrQuorumNotReached) {
+		t.Fatalf("expected ErrQuorumNotReached at 4/7 (< 5/7), got %v", err)
+	}
+}
+
+func TestQuasarLeaseProviderImplementsHaLeases(t *testing.T) {
+	_, signers := makeLocalVoters(t, 4)
+	auth, err := NewAuthority(AuthorityConfig{
+		Domain:  DomainIngress,
+		Profile: topology.ProfileBFT4,
+		Voters:  signers,
+	})
+	if err != nil {
+		t.Fatalf("NewAuthority(BFT4): %v", err)
+	}
+	lp := NewLeaseProvider(auth, ha.Member{ID: "ingress-1", Addr: "10.0.0.1:443"})
+
+	l1, err := lp.Acquire(context.Background(), "route/pg-primary")
+	if err != nil {
+		t.Fatalf("Acquire(1): %v", err)
+	}
+	l2, err := lp.Acquire(context.Background(), "route/pg-primary")
+	if err != nil {
+		t.Fatalf("Acquire(2): %v", err)
+	}
+	if l1 != l2 || l1.Round != 1 {
+		t.Fatalf("stable owner renewal should preserve round 1, got %+v vs %+v", l1, l2)
+	}
+	cert, ok := lp.LatestCertificate("route/pg-primary")
+	if !ok || auth.VerifyLeaseCert(cert) != nil {
+		t.Fatalf("expected verified latest certificate")
+	}
+}

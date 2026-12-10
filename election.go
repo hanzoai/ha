@@ -5,17 +5,16 @@
 
 package ha
 
-// Single-writer election WITHOUT a coordinator. Answers one question, identically
-// on every replica: "which replica is the single writer for key K?" via Rendezvous
-// (Highest-Random-Weight) hashing over the live membership set. No election
-// protocol, no lock service, no service discovery, no Postgres, no Redis.
+// Deterministic Rendezvous (Highest-Random-Weight) placement preference ranking
+// over a membership set.
 //
-// The key is any stable string that names a unit of ownership — an org id (the
-// owning replica writes ALL of that org's databases, so the org's data has locality
-// and moves as one unit on failover), a shard id, or a singleton job name. Reads are
-// served from any replica; only writes are gated. A unit that outgrows one writer is
-// a future sub-shard concern (hash key+shard); one-key-one-owner is the correct,
-// simple default and the natural isolation boundary.
+// IMPORTANT: Owner, IsOwner, and Replicas are strictly for PLACEMENT PREFERENCES
+// (preferred-owner ordering, shard locality, and standby pre-warming). Because
+// Rendezvous hashing is coordination-free, two partitioned replicas with
+// divergent membership views can each select themselves — HRW is therefore
+// NON-AUTHORITATIVE during partitions. Authoritative single-writer safety MUST
+// pair placement preferences with a quorum-backed, monotonically fenced Lease
+// (see Leases, EpochFence, package lease, and package quasarha).
 
 import (
 	"crypto/sha256"

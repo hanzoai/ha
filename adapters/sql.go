@@ -1,0 +1,451 @@
+// Copyright 2025-2026 Hanzo AI Inc. All Rights Reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+
+// Package adapters provides Hanzo HA v1 domain integration coordinators for
+// SQL (PostgreSQL 18), Hanzo KV (hanzoai/kv), S3, Datastore, Base, Cloud,
+// and Blockchain chains (hanzod/luxd/zood), all backed by monotonic epoch
+// fencing and native Lux Quasar post-quantum consensus.
+package adapters
+
+import (
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/hanzoai/ha"
+	"github.com/hanzoai/ha/lease"
+	"github.com/hanzoai/ha/quasarha"
+)
+
+const (
+	sqlAlterSystemReadOnly = "ALTER SYSTEM SET default_transaction_read_only = on"
+	sqlReloadConf          = "SELECT pg_reload_conf()"
+	sqlTerminateNonSuper   = `SELECT count(*) FROM (
+		SELECT pg_terminate_backend(pid)
+		FROM pg_stat_activity
+		WHERE pid <> pg_backend_pid()
+		  AND datname IS NOT NULL
+		  AND backend_type = 'client backend'
+		  AND NOT EXISTS (
+			  SELECT 1 FROM pg_roles r WHERE r.rolname = pg_stat_activity.usename AND r.rolsuper
+		  )
+	) terminated`
+	sqlShowReadOnly      = "SHOW default_transaction_read_only"
+	sqlWriteProbeTempTbl = "CREATE TEMP TABLE _hanzo_fence_probe (id integer)"
+)
+
+// DurabilityMode governs commit-durability checks during SQL failovers.
+type DurabilityMode string
+
+const (
+	// FinancialSyncStrict requires synchronous_commit and >= 1 healthy sync
+	// standby; fails closed unless an audited, time-bounded OperatorOverride is supplied.
+	FinancialSyncStrict DurabilityMode = "financial_sync_strict"
+	// StandardAsync permits asynchronous replication for non-financial SQL workloads.
+	StandardAsync DurabilityMode = "standard_async"
+)
+
+var (
+	ErrDurabilityViolation     = errors.New("adapters/sql: strict financial durability violated (fail-closed)")
+	ErrInvalidOverride         = errors.New("adapters/sql: invalid operator durability override")
+	ErrOverrideExpired         = errors.New("adapters/sql: operator durability override expired")
+	ErrFenceFailed             = errors.New("adapters/sql: outgoing primary fencing failed")
+	ErrFenceVerificationFailed = errors.New("adapters/sql: fence write-rejection probe failed")
+)
+
+// ReplicationStatus captures PostgreSQL synchronous standby readiness.
+type ReplicationStatus struct {
+	SynchronousCommitEnabled bool
+	SyncStandbysHealthy      int
+	SynchronousStandbyNames  []string
+}
+
+// OperatorOverride is an explicit, audited, time-bounded waiver for emergencies.
+type OperatorOverride struct {
+	OperatorID string    `json:"operator_id"`
+	Reason     string    `json:"reason"`
+	TicketID   string    `json:"ticket_id,omitempty"`
+	IssuedAt   time.Time `json:"issued_at"`
+	ExpiresAt  time.Time `json:"expires_at"`
+}
+
+// OverrideAuditEvent records any emergency bypass of FinancialSyncStrict.
+type OverrideAuditEvent struct {
+	ServiceID       string           `json:"service_id"`
+	CandidateNodeID string           `json:"candidate_node_id"`
+	TargetEpoch     uint64           `json:"target_epoch"`
+	EvaluatedAt     time.Time        `json:"evaluated_at"`
+	Override        OperatorOverride `json:"override"`
+}
+
+// DurabilityDecision records the evaluated PostgreSQL durability posture.
+type DurabilityDecision struct {
+	Mode                      DurabilityMode    `json:"mode"`
+	DegradedByOverride        bool              `json:"degraded_by_override"`
+	PostgresSynchronousCommit string            `json:"postgres_synchronous_commit"`
+	Override                  *OperatorOverride `json:"override,omitempty"`
+}
+
+// DurabilityPolicy enforces fail-closed financial durability checks.
+type DurabilityPolicy struct {
+	Mode            DurabilityMode
+	MinSyncStandbys int
+	MaxOverrideTTL  time.Duration
+	AuditSink       func(OverrideAuditEvent)
+}
+
+// Evaluate checks whether SQL promotion is permitted under the policy.
+func (p DurabilityPolicy) Evaluate(
+	serviceID, candidateNodeID string,
+	targetEpoch uint64,
+	status ReplicationStatus,
+	override *OperatorOverride,
+	now time.Time,
+) (DurabilityDecision, error) {
+	mode := p.Mode
+	if mode == "" {
+		mode = FinancialSyncStrict
+	}
+	if mode == StandardAsync {
+		return DurabilityDecision{
+			Mode:                      StandardAsync,
+			PostgresSynchronousCommit: "local",
+		}, nil
+	}
+	if mode != FinancialSyncStrict {
+		return DurabilityDecision{}, fmt.Errorf("%w: unsupported mode %q", ErrDurabilityViolation, mode)
+	}
+	minSync := p.MinSyncStandbys
+	if minSync <= 0 {
+		minSync = 1
+	}
+	if status.SynchronousCommitEnabled && status.SyncStandbysHealthy >= minSync {
+		return DurabilityDecision{
+			Mode:                      FinancialSyncStrict,
+			PostgresSynchronousCommit: "on",
+		}, nil
+	}
+	if override == nil {
+		return DurabilityDecision{}, fmt.Errorf(
+			"%w: sync_commit=%t healthy_sync_standbys=%d required=%d",
+			ErrDurabilityViolation, status.SynchronousCommitEnabled, status.SyncStandbysHealthy, minSync,
+		)
+	}
+	maxTTL := p.MaxOverrideTTL
+	if maxTTL <= 0 {
+		maxTTL = 4 * time.Hour
+	}
+	if strings.TrimSpace(override.OperatorID) == "" || strings.TrimSpace(override.Reason) == "" || override.ExpiresAt.IsZero() {
+		return DurabilityDecision{}, fmt.Errorf("%w: operator_id, reason, and expires_at are required", ErrInvalidOverride)
+	}
+	if !override.ExpiresAt.After(now) {
+		return DurabilityDecision{}, fmt.Errorf("%w: expired at %s", ErrOverrideExpired, override.ExpiresAt.UTC().Format(time.RFC3339))
+	}
+	if override.ExpiresAt.Sub(now) > maxTTL {
+		return DurabilityDecision{}, fmt.Errorf("%w: TTL %s exceeds max %s", ErrInvalidOverride, override.ExpiresAt.Sub(now), maxTTL)
+	}
+	cp := *override
+	if p.AuditSink != nil {
+		p.AuditSink(OverrideAuditEvent{
+			ServiceID:       serviceID,
+			CandidateNodeID: candidateNodeID,
+			TargetEpoch:     targetEpoch,
+			EvaluatedAt:     now.UTC(),
+			Override:        cp,
+		})
+	}
+	return DurabilityDecision{
+		Mode:                      FinancialSyncStrict,
+		DegradedByOverride:        true,
+		PostgresSynchronousCommit: "local",
+		Override:                  &cp,
+	}, nil
+}
+
+// FencingProof records verifiable proof that a former SQL primary rejects writes.
+type FencingProof struct {
+	NodeID             string    `json:"node_id"`
+	FencedAt           time.Time `json:"fenced_at"`
+	Method             string    `json:"method"`
+	TerminatedBackends int       `json:"terminated_backends"`
+	WritesRejected     bool      `json:"writes_rejected"`
+	ProbeError         string    `json:"probe_error"`
+	Verified           bool      `json:"verified"`
+	ProofHash          string    `json:"proof_hash"`
+}
+
+// ComputeHash derives a deterministic SHA-256 hex digest over the proof fields.
+func (p FencingProof) ComputeHash() string {
+	payload := fmt.Sprintf("node=%s|ts=%d|method=%s|terminated=%d|writes_rejected=%t|verified=%t|probe=%s",
+		p.NodeID, p.FencedAt.UTC().UnixNano(), p.Method, p.TerminatedBackends, p.WritesRejected, p.Verified, p.ProbeError)
+	sum := sha256.Sum256([]byte(payload))
+	return hex.EncodeToString(sum[:])
+}
+
+// SQLFencer isolates an outgoing SQL primary and returns a verified FencingProof.
+type SQLFencer interface {
+	Fence(ctx context.Context, nodeID string) (FencingProof, error)
+}
+
+// SQLRow abstracts a single scanned SQL row (satisfied by *sql.Row).
+type SQLRow interface {
+	Scan(dest ...any) error
+}
+
+// SQLExecutor abstracts minimal SQL operations for PostgresFencer.
+type SQLExecutor interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) SQLRow
+}
+
+// SQLNodeConnector opens admin and fresh write-probe executors for a PG node.
+type SQLNodeConnector func(ctx context.Context, nodeID string) (admin SQLExecutor, probe SQLExecutor, cleanup func(), err error)
+
+// PostgresFencer enforces read-only mode, reloads config, terminates non-superuser
+// client backends, and proves via CREATE TEMP TABLE that writes fail with 25006.
+type PostgresFencer struct {
+	Connect SQLNodeConnector
+	Now     func() time.Time
+}
+
+// Fence executes the full stale-session termination and read-only write-probe proof.
+func (f *PostgresFencer) Fence(ctx context.Context, nodeID string) (FencingProof, error) {
+	if nodeID == "" || f.Connect == nil {
+		return FencingProof{}, fmt.Errorf("%w: nodeID and connector required", ErrFenceFailed)
+	}
+	adminExec, probeExec, cleanup, err := f.Connect(ctx, nodeID)
+	if err != nil {
+		return FencingProof{}, fmt.Errorf("%w: connect %s: %v", ErrFenceFailed, nodeID, err)
+	}
+	if cleanup != nil {
+		defer cleanup()
+	}
+	if probeExec == nil {
+		probeExec = adminExec
+	}
+	if _, err := adminExec.ExecContext(ctx, sqlAlterSystemReadOnly); err != nil {
+		return FencingProof{}, fmt.Errorf("%w: ALTER SYSTEM failed on %s: %v", ErrFenceFailed, nodeID, err)
+	}
+	var reloaded bool
+	if err := adminExec.QueryRowContext(ctx, sqlReloadConf).Scan(&reloaded); err != nil || !reloaded {
+		return FencingProof{}, fmt.Errorf("%w: pg_reload_conf failed on %s: %v", ErrFenceFailed, nodeID, err)
+	}
+	var terminated int
+	if err := adminExec.QueryRowContext(ctx, sqlTerminateNonSuper).Scan(&terminated); err != nil {
+		return FencingProof{}, fmt.Errorf("%w: pg_terminate_backend failed on %s: %v", ErrFenceFailed, nodeID, err)
+	}
+	var ro string
+	if err := probeExec.QueryRowContext(ctx, sqlShowReadOnly).Scan(&ro); err != nil || !strings.EqualFold(strings.TrimSpace(ro), "on") {
+		return FencingProof{}, fmt.Errorf("%w: default_transaction_read_only=%q on %s", ErrFenceVerificationFailed, ro, nodeID)
+	}
+	_, probeErr := probeExec.ExecContext(ctx, sqlWriteProbeTempTbl)
+	if probeErr == nil {
+		return FencingProof{}, fmt.Errorf("%w: write probe succeeded on %s; primary still writable", ErrFenceVerificationFailed, nodeID)
+	}
+	msg := strings.ToLower(probeErr.Error())
+	if !strings.Contains(msg, "read-only") && !strings.Contains(msg, "read only") && !strings.Contains(msg, "25006") {
+		return FencingProof{}, fmt.Errorf("%w: unexpected probe error on %s: %v", ErrFenceVerificationFailed, nodeID, probeErr)
+	}
+	nowFn := f.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	proof := FencingProof{
+		NodeID:             nodeID,
+		FencedAt:           nowFn().UTC(),
+		Method:             "postgres_readonly_and_terminate",
+		TerminatedBackends: terminated,
+		WritesRejected:     true,
+		ProbeError:         probeErr.Error(),
+		Verified:           true,
+	}
+	proof.ProofHash = proof.ComputeHash()
+	return proof, nil
+}
+
+// SQLPromoter promotes a PostgreSQL standby once fencing is verified.
+type SQLPromoter interface {
+	PromoteStandby(ctx context.Context, nodeID string, epoch uint64, decision DurabilityDecision) error
+}
+
+// SQLCoordinatorConfig configures SQLCoordinator.
+type SQLCoordinatorConfig struct {
+	ServiceKey string
+	Store      lease.Store
+	Authority  *quasarha.Authority
+	Fencer     SQLFencer
+	Promoter   SQLPromoter
+	Durability DurabilityPolicy
+	LeaseTTL   time.Duration
+	Now        func() time.Time
+}
+
+// SQLPromotionResult records a completed, fenced, Quasar-certified SQL failover.
+type SQLPromotionResult struct {
+	Lease           lease.WriterLease  `json:"lease"`
+	PreviousPrimary string             `json:"previous_primary"`
+	FencingProof    *FencingProof      `json:"fencing_proof,omitempty"`
+	Durability      DurabilityDecision `json:"durability"`
+}
+
+// SQLCoordinator governs PostgreSQL 18 single-writer leases, mutation-boundary
+// epoch checks, stale-session fencing, and FinancialSyncStrict failovers.
+type SQLCoordinator struct {
+	key        string
+	store      lease.Store
+	authority  *quasarha.Authority
+	fencer     SQLFencer
+	promoter   SQLPromoter
+	durability DurabilityPolicy
+	leaseTTL   time.Duration
+	now        func() time.Time
+
+	mu    sync.Mutex
+	fence *ha.EpochFence
+}
+
+// NewSQLCoordinator constructs a validated SQLCoordinator.
+func NewSQLCoordinator(cfg SQLCoordinatorConfig) (*SQLCoordinator, error) {
+	if cfg.ServiceKey == "" || cfg.Store == nil {
+		return nil, fmt.Errorf("%w: sql coordinator requires service key and lease store", lease.ErrInvalidConfig)
+	}
+	ttl := cfg.LeaseTTL
+	if ttl <= 0 {
+		ttl = 15 * time.Second
+	}
+	nowFn := cfg.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	return &SQLCoordinator{
+		key:        cfg.ServiceKey,
+		store:      cfg.Store,
+		authority:  cfg.Authority,
+		fencer:     cfg.Fencer,
+		promoter:   cfg.Promoter,
+		durability: cfg.Durability,
+		leaseTTL:   ttl,
+		now:        nowFn,
+		fence:      ha.NewEpochFence(),
+	}, nil
+}
+
+// CheckMutation validates a SQL write request's fenced Lease (and optional
+// Quasar PQ certificate) at the mutation boundary, rejecting stale epochs.
+func (c *SQLCoordinator) CheckMutation(wl lease.WriterLease) error {
+	if c.authority != nil {
+		if err := c.authority.VerifyLeaseCert(wl.QuasarCert); err != nil {
+			return err
+		}
+	}
+	return c.fence.Admit(wl.ToHaLease())
+}
+
+// Promote executes a split-brain-safe PostgreSQL failover:
+//  1. Reads authoritative quorum lease.
+//  2. Enforces DurabilityPolicy (FinancialSyncStrict fail-closed).
+//  3. Fences outgoing primary and verifies write rejection BEFORE promotion.
+//  4. Promotes candidate standby.
+//  5. Certifies incremented WriterEpoch with Quasar PQ consensus and commits CAS.
+func (c *SQLCoordinator) Promote(
+	ctx context.Context,
+	candidate ha.Member,
+	status ReplicationStatus,
+	override *OperatorOverride,
+) (SQLPromotionResult, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if candidate.ID == "" {
+		return SQLPromotionResult{}, fmt.Errorf("%w: candidate node ID required", lease.ErrInvalidConfig)
+	}
+	rec, err := c.store.Get(ctx, c.key)
+	if err != nil {
+		return SQLPromotionResult{}, err
+	}
+	prevEpoch := uint64(0)
+	prevPrimary := ""
+	if rec.Exists {
+		prevEpoch = rec.Lease.Epoch
+		prevPrimary = rec.Lease.Node
+	}
+	nextEpoch := prevEpoch + 1
+
+	now := c.now().UTC()
+	dur, err := c.durability.Evaluate(c.key, candidate.ID, nextEpoch, status, override, now)
+	if err != nil {
+		return SQLPromotionResult{}, err
+	}
+
+	var proofPtr *FencingProof
+	proofHash := ""
+	if prevPrimary != "" && prevPrimary != candidate.ID {
+		if c.fencer == nil {
+			return SQLPromotionResult{}, fmt.Errorf("%w: fencer required to demote %s", ErrFenceFailed, prevPrimary)
+		}
+		proof, err := c.fencer.Fence(ctx, prevPrimary)
+		if err != nil {
+			return SQLPromotionResult{}, err
+		}
+		if !proof.Verified || !proof.WritesRejected || proof.ProofHash == "" {
+			return SQLPromotionResult{}, fmt.Errorf("%w: unverified proof for %s", ErrFenceVerificationFailed, prevPrimary)
+		}
+		cp := proof
+		proofPtr = &cp
+		proofHash = proof.ProofHash
+	}
+
+	if c.promoter != nil {
+		if err := c.promoter.PromoteStandby(ctx, candidate.ID, nextEpoch, dur); err != nil {
+			return SQLPromotionResult{}, err
+		}
+	}
+
+	next := lease.WriterLease{
+		Key:              c.key,
+		Node:             candidate.ID,
+		Addr:             candidate.Addr,
+		Epoch:            nextEpoch,
+		TTLSec:           int(c.leaseTTL.Seconds()),
+		UpdatedAt:        now,
+		ExpiresAt:        now.Add(c.leaseTTL),
+		FencingProofHash: proofHash,
+	}
+	if c.authority != nil {
+		cert, err := c.authority.CertifyLease(ctx, next.ToHaLease())
+		if err != nil {
+			return SQLPromotionResult{}, err
+		}
+		next.QuasarCert = cert
+	}
+
+	var ok bool
+	if !rec.Exists {
+		ok, _, err = c.store.Create(ctx, c.key, next)
+	} else {
+		ok, _, err = c.store.CompareAndSwap(ctx, c.key, rec.ModRev, next)
+	}
+	if err != nil {
+		return SQLPromotionResult{}, err
+	}
+	if !ok {
+		return SQLPromotionResult{}, fmt.Errorf("%w: concurrent failover won CAS for %s", lease.ErrStaleEpoch, c.key)
+	}
+	if err := c.fence.Admit(next.ToHaLease()); err != nil {
+		return SQLPromotionResult{}, err
+	}
+	return SQLPromotionResult{
+		Lease:           next,
+		PreviousPrimary: prevPrimary,
+		FencingProof:    proofPtr,
+		Durability:      dur,
+	}, nil
+}

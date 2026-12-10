@@ -1,51 +1,46 @@
-# LLM.md — ha
+# LLM.md — Hanzo HA (`github.com/hanzoai/ha`)
 
-`github.com/hanzoai/ha` — Hanzo's HA coordination primitive. Single-writer election
-over a live membership set via Rendezvous (HRW) hashing. No coordinator, lock
-service, Postgres, or Redis. Pure Go, stdlib-only (`crypto/sha256`,
-`encoding/binary`, `context`), zero external deps.
+`github.com/hanzoai/ha` is the canonical **Hanzo HA v1** coordination repository backed by **native Lux Quasar post-quantum consensus** (`github.com/luxfi/consensus/protocol/quasar`), with **`hanzoai/kine`** retained as the Kubernetes compatibility adapter.
 
-## What it is / is not
-- **Is:** the answer to "who is the single writer for key K right now", identical on
-  every replica. `Owner` / `IsOwner` / `Replicas` + the `Membership` seam + `Static`.
-- **Is NOT:** storage, replication, a lock service, or consensus. It decides WHO
-  writes, never HOW state is stored/shipped. That is `hanzoai/vfs` (SQLite + object
-  store), which composes this for its writer gate.
+`LLM.md` is the canonical AI instruction file; `AGENTS.md`, `CLAUDE.md`, and `GEMINI.md` are local symlinks to `LLM.md` (gitignored per repo convention).
 
-## Fencing (fence.go) — the value election cannot supply alone
-Election is coordination-free, so two replicas with divergent (stale) membership
-views can EACH elect themselves writer for K (split-brain), and election cannot make
-a deposed writer STOP. `fence.go` adds the composable VALUE + SEAM that closes this,
-**without** doing any I/O or importing consensus:
-- `Round uint64` — the monotone fencing epoch; the ONLY value crossing into storage.
-- `Lease{Key, Owner, Round}` — binds an elected owner to the round it writes at. Inert
-  once superseded: the STORE (`hanzoai/vfs/replica.FencedStore`) rejects a stale round.
-- `Fencer.Acquire(ctx, key) (Lease, error)` — the seam. The round SOURCE plugs in
-  behind it: a single linearizable register today (object-store CAS / coordination DB),
-  a BFT-agreed round (Lux quasar RSM) tomorrow — never folded into this pure package.
-- `StaticFencer(self)` — single-process Fencer (round always 1), the safe default and
-  test/dev source, mirroring `Static` for Membership.
+## Non-Negotiable Architecture Rules
 
-Invariant every Fencer MUST hold: the round is monotone non-decreasing per key across
-ALL callers and STRICTLY increases on a writer handoff, so a new lease outranks every
-prior holder and the store fences the old writer by refusing any lower round.
+1. **Naming:** Always use **Hanzo KV** (`hanzoai/kv`). Never use third-party cache fork names.
+2. **Quorum Honesty:** NEVER conflate 3-node `2/3` CFT control-plane quorum (`topology.ProfileCFT3`) with HIP-0125's 7-voter `5/7` BFT finality (`topology.ProfileBFT7HIP0125`). Reject weakened thresholds (`2Q - N <= f` for BFT) and reject broken fault-domain placements such as `2-2-1` across 3 hosts for 5-voter BFT.
+3. **Rendezvous Placement vs Write Authority:** `ha.Owner`, `ha.IsOwner`, `ha.Replicas`, and `ha.RankPreferences` are STRICTLY for advisory placement preferences / pre-warm ordering (`PlacementPreference.Authoritative == false`). They are coordination-free and non-authoritative during partitions. Write authority MUST come from a quorum-fenced `ha.Lease` (`lease.Elector` / `quasarha.Authority`) validated by `ha.EpochFence`.
+4. **Kill `hanzo-ha-proxy` via `hanzo-ingress`:** Dynamic L4/L7 routing lives in `github.com/hanzoai/ha/ingress` (`DynamicProvider`, `Snapshot`, `EpochConnectionTracker`, PG/Hanzo KV/HTTP/TCP probes) so `hanzo-ingress` absorbs all TCP/HTTP HA failover and connection epoch fencing natively.
+5. **Fail-Closed Everywhere:** On quorum loss (`ErrQuorumLost`), stale/regressive epoch (`ErrStaleRound` / `ErrStaleEpoch`), invalid Quasar PQ cert (`ErrCertInvalid`), missing SQL `FinancialSyncStrict` standby without an audited override, or unverified outgoing primary fencing, ALWAYS fail closed.
 
-## Provenance
-Extracted verbatim from `hanzoai/vfs/replica/owner.go` (HIP-0107), which is
-storage-agnostic pure Go and had no vfs-internal callers — it was hosted in a SQLite
-library only for historical reasons. Promoting it to its own package is the
-decomplection: coordination (this) vs replication (vfs) are orthogonal concerns.
-The `key` argument generalizes the original `orgID` (any stable ownership unit: org,
-shard, or singleton job name).
+## Package Layout & Import DAG
 
-## Consumers
-- `hanzoai/visor` billing (exactly-once hourly metering): `ha.IsOwner("_global", …)`
-  gates lease claims so exactly one replica bills per wall-clock hour.
-- Adoption target (HIP-0107): iam / commerce / base and any singleton workload.
+```
+ha (root, zero external deps)
+  └── topology       (node admission, liveness, fault domains, CFT vs BFT profiles)
+        └── quasarha (github.com/luxfi/consensus/protocol/quasar ML-DSA-65 WeightedQuorumCert)
+              └── lease   (QuorumStore, MemoryStore, Elector CAS + monotonic epochs + Quasar certs)
+                    ├── kine     (hanzoai/kine etcd v3 KV.Txn ModRevision CAS adapter)
+                    ├── ingress  (DynamicProvider + EpochConnectionTracker for hanzo-ingress)
+                    └── adapters (SQL PG18, Hanzo KV, S3, Datastore, Base, Cloud, Chain hanzod/luxd/zood)
+```
 
-## Roadmap
-- `ha/k8s` (Phase 2): the cluster `Membership` — lists Running+Ready pods by label
-  via the in-cluster K8s API. Currently lives as `k8sMembership` inside visor; folding
-  it here makes the K8s lister the ONE shared source (no per-service copy).
+## Domains Secured by Quasar (`quasarha.Domain`)
+
+- `DomainCloud` (`0x48410001`) — Cloud API/gateway singletons, billing sweep, KMS rotation
+- `DomainIngress` (`0x48410002`) — `hanzo-ingress` dynamic pinned-writer routes & connection epoch fencing
+- `DomainDataSQL` (`0x48410003`) — PostgreSQL 18 primary failover, `PostgresFencer`, `FinancialSyncStrict`
+- `DomainDataKV` (`0x48410004`) — Hanzo KV (`hanzoai/kv`) Sentinel quorum & fenced master handoff
+- `DomainDataS3` (`0x48410005`) — Hanzo S3 filer/master metadata & erasure placement preferences
+- `DomainDataDatastore` (`0x48410006`) — Hanzo Datastore shard leader & DDL epoch fencing
+- `DomainDataBase` (`0x48410007`) — Hanzo Base per-org VFS writer leases & locality
+- `DomainChain` (`0x48410008`) — `hanzod` / `luxd` / `zood` BFT validator lifecycle, placement & Quasar PQ checkpoints
+
+## Testing Gate (`hanzo.yml`)
+
+```bash
+go build ./...
+go vet ./...
+go test -race -count=1 ./...
+```
 
 Update THIS file for notes; do not add scratch summary files.
