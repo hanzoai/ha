@@ -10,6 +10,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -50,16 +52,17 @@ type Backend struct {
 
 // Route is one resolved L4 TCP or L7 HTTP service entry in a RoutingSnapshot.
 type Route struct {
-	Name            string                     `json:"name"`
-	Protocol        Protocol                   `json:"protocol"`
-	Mode            RouteMode                  `json:"mode"`
-	EntryPoint      string                     `json:"entry_point"`
-	LeaseKey        string                     `json:"lease_key,omitempty"`
-	WriterEpoch     uint64                     `json:"writer_epoch,omitempty"`
-	Backends        []Backend                  `json:"backends"`
-	FencedClosed    bool                       `json:"fenced_closed"`
-	QuasarCert      *quasarha.LeaseCertificate `json:"quasar_cert,omitempty"`
-	Error           string                     `json:"error,omitempty"`
+	Name         string                     `json:"name"`
+	Protocol     Protocol                   `json:"protocol"`
+	Mode         RouteMode                  `json:"mode"`
+	EntryPoint   string                     `json:"entry_point"`
+	LeaseKey     string                     `json:"lease_key,omitempty"`
+	WriterEpoch  uint64                     `json:"writer_epoch,omitempty"`
+	ExpiresAt    time.Time                  `json:"expires_at,omitempty"`
+	Backends     []Backend                  `json:"backends"`
+	FencedClosed bool                       `json:"fenced_closed"`
+	QuasarCert   *quasarha.LeaseCertificate `json:"quasar_cert,omitempty"`
+	Error        string                     `json:"error,omitempty"`
 }
 
 // Snapshot is an atomic dynamic routing table delivered to hanzo-ingress.
@@ -73,12 +76,30 @@ type Snapshot struct {
 
 // PinnedWriterSpec defines a quorum-fenced single-writer route (e.g. PG18 primary
 // or Hanzo KV master) consumed by hanzo-ingress.
+//
+// Prefer the read-only observer configuration (Store + LeaseKey) for ingress
+// proxies so ingress never attempts to mutate or claim a database writer lease.
+// Elector remains supported for co-located topologies and tests; both paths
+// fail closed on store/quorum loss, lease expiration, and invalid Quasar certs.
 type PinnedWriterSpec struct {
 	Name       string
 	Protocol   Protocol
 	EntryPoint string
-	Elector    *lease.Elector
-	// Optional extra Quasar verifier (in addition to Elector's Authority).
+	// Store + LeaseKey configure a read-only lease observer (recommended for
+	// ingress proxies). When Store is non-nil, DynamicProvider reads via
+	// Store.Get(ctx, LeaseKey) and never mutates the lease store.
+	Store    lease.Store
+	LeaseKey string
+	// Elector optionally supplies an in-process lease.Elector when Store is nil.
+	Elector *lease.Elector
+	// TargetPort optionally rewrites the resolved writer address port (e.g.
+	// routing :9655 PG ZAP to the PG primary host on its ZAP port while sharing
+	// the single /hanzo/ha/pg/writer lease). Verified against the lease's
+	// original address before rewriting.
+	TargetPort int
+	// Optional Quasar verifier (verify-only Authority from quasarha.NewVerifier
+	// or signing Authority). Enforces VerifyBoundLeaseGrant (exact lease match
+	// and QCTypeLeaseGrant).
 	Authority *quasarha.Authority
 	// Optional probe to verify the active lease holder's socket is accepting traffic.
 	Probe ProbeFunc
@@ -97,10 +118,13 @@ type PoolSpec struct {
 
 // EpochConnectionTracker fences active L4/L7 connections in hanzo-ingress:
 // whenever a pinned writer route advances to a higher epoch (or fails closed
-// on quorum loss), all connections bound to superseded epochs are closed immediately.
+// on quorum loss), all connections bound to superseded epochs are closed
+// immediately, and new connections are rejected while fenced closed.
 type EpochConnectionTracker struct {
 	mu          sync.Mutex
-	epochs      map[string]uint64
+	epochs      map[string]uint64 // monotonic high-water epoch per route
+	active      map[string]uint64 // currently open epoch (0 when fenced closed)
+	fenced      map[string]bool   // explicit fail-closed state per route
 	connections map[string]map[io.Closer]uint64
 }
 
@@ -108,21 +132,37 @@ type EpochConnectionTracker struct {
 func NewEpochConnectionTracker() *EpochConnectionTracker {
 	return &EpochConnectionTracker{
 		epochs:      make(map[string]uint64),
+		active:      make(map[string]uint64),
+		fenced:      make(map[string]bool),
 		connections: make(map[string]map[io.Closer]uint64),
 	}
 }
 
+// IsFenced reports whether routeName is currently fenced closed (e.g. due to
+// quorum loss, expired lease, or invalid Quasar certificate).
+func (t *EpochConnectionTracker) IsFenced(routeName string) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.fenced[routeName]
+}
+
 // Register binds an active connection to routeName at epoch. Returns an error
-// (and refuses registration) if epoch is stale relative to the route's latest
-// admitted epoch.
+// (and refuses registration) if routeName is currently fenced closed or if
+// epoch is stale relative to the route's latest admitted/active epoch.
 func (t *EpochConnectionTracker) Register(routeName string, epoch uint64, conn io.Closer) error {
 	if routeName == "" || epoch == 0 || conn == nil {
 		return errors.New("ingress: routeName, positive epoch, and conn are required")
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if t.fenced[routeName] {
+		return fmt.Errorf("%w: route %q is fenced closed", ha.ErrStaleRound, routeName)
+	}
 	if cur := t.epochs[routeName]; epoch < cur {
-		return fmt.Errorf("%w: route %q connection epoch %d < active %d", ha.ErrStaleRound, routeName, epoch, cur)
+		return fmt.Errorf("%w: route %q connection epoch %d < high-water %d", ha.ErrStaleRound, routeName, epoch, cur)
+	}
+	if act := t.active[routeName]; act > 0 && epoch != act {
+		return fmt.Errorf("%w: route %q connection epoch %d != active %d", ha.ErrStaleRound, routeName, epoch, act)
 	}
 	if t.connections[routeName] == nil {
 		t.connections[routeName] = make(map[io.Closer]uint64)
@@ -140,20 +180,53 @@ func (t *EpochConnectionTracker) Unregister(routeName string, conn io.Closer) {
 	t.mu.Unlock()
 }
 
+// Fence immediately marks routeName fenced closed and closes ALL tracked
+// connections for routeName. New Register calls for routeName are rejected
+// until AdvanceEpoch installs a valid positive epoch >= high-water.
+func (t *EpochConnectionTracker) Fence(routeName string) int {
+	return t.AdvanceEpoch(routeName, 0)
+}
+
 // AdvanceEpoch updates the active epoch for routeName and closes every tracked
-// connection bound to an older epoch. If newEpoch == 0 (quorum-loss fail-closed),
-// ALL active connections for routeName are closed immediately. Returns count closed.
+// connection bound to an older epoch. If newEpoch == 0 (quorum-loss / expiry
+// fail-closed), routeName is marked fenced closed (rejecting new Register calls)
+// and ALL active connections for routeName are closed immediately. A stale
+// positive newEpoch (< high-water) never unfences or lowers the high-water mark.
+// Returns count closed.
 func (t *EpochConnectionTracker) AdvanceEpoch(routeName string, newEpoch uint64) int {
 	var toClose []io.Closer
 	t.mu.Lock()
-	if newEpoch > t.epochs[routeName] {
-		t.epochs[routeName] = newEpoch
-	}
-	if m, ok := t.connections[routeName]; ok {
-		for conn, connEpoch := range m {
-			if newEpoch == 0 || connEpoch < t.epochs[routeName] {
+	if newEpoch == 0 {
+		t.fenced[routeName] = true
+		t.active[routeName] = 0
+		if m, ok := t.connections[routeName]; ok {
+			for conn := range m {
 				toClose = append(toClose, conn)
 				delete(m, conn)
+			}
+		}
+	} else if newEpoch >= t.epochs[routeName] {
+		t.epochs[routeName] = newEpoch
+		t.active[routeName] = newEpoch
+		t.fenced[routeName] = false
+		if m, ok := t.connections[routeName]; ok {
+			for conn, connEpoch := range m {
+				if connEpoch < newEpoch {
+					toClose = append(toClose, conn)
+					delete(m, conn)
+				}
+			}
+		}
+	} else {
+		// Stale epoch attempt (< high-water): keep high-water and drain any
+		// stale sockets, never lowering epoch or clearing fenced state.
+		hw := t.epochs[routeName]
+		if m, ok := t.connections[routeName]; ok {
+			for conn, connEpoch := range m {
+				if connEpoch < hw {
+					toClose = append(toClose, conn)
+					delete(m, conn)
+				}
 			}
 		}
 	}
@@ -199,8 +272,12 @@ func (p *DynamicProvider) Tracker() *EpochConnectionTracker { return p.tracker }
 
 // RegisterPinnedWriter registers a quorum-fenced single-writer route.
 func (p *DynamicProvider) RegisterPinnedWriter(spec PinnedWriterSpec) error {
-	if strings.TrimSpace(spec.Name) == "" || spec.Elector == nil {
-		return errors.New("ingress: pinned writer route requires name and elector")
+	if strings.TrimSpace(spec.Name) == "" {
+		return errors.New("ingress: pinned writer route requires name")
+	}
+	hasObserver := spec.Store != nil && strings.TrimSpace(spec.LeaseKey) != ""
+	if !hasObserver && spec.Elector == nil {
+		return errors.New("ingress: pinned writer route requires (store + leaseKey) or elector")
 	}
 	if spec.Protocol == "" {
 		spec.Protocol = ProtocolTCP
@@ -225,6 +302,30 @@ func (p *DynamicProvider) RegisterPool(spec PoolSpec) error {
 	return nil
 }
 
+func isUnhealthyElectorSource(src string) bool {
+	switch src {
+	case "expired-yield",
+		"self-unhealthy-cannot-takeover",
+		"self-unhealthy-withholding-renewal",
+		"quorum-lost-fail-closed",
+		"no-healthy-candidate":
+		return true
+	default:
+		return strings.HasPrefix(src, "fenced-")
+	}
+}
+
+func rewriteTargetPort(addr string, port int) (string, error) {
+	if port <= 0 {
+		return addr, nil
+	}
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return "", fmt.Errorf("invalid writer address %q for port override %d: %w", addr, port, err)
+	}
+	return net.JoinHostPort(host, strconv.Itoa(port)), nil
+}
+
 // Reconcile resolves every registered writer and pool route once, updates the
 // EpochConnectionTracker (draining stale-epoch sockets on failover or quorum
 // loss), and returns an atomic Snapshot.
@@ -240,60 +341,106 @@ func (p *DynamicProvider) Reconcile(ctx context.Context) Snapshot {
 	}
 	p.mu.RUnlock()
 
+	now := p.now().UTC()
 	routes := make(map[string]Route, len(writers)+len(pools))
 
 	for _, w := range writers {
+		leaseKey := strings.TrimSpace(w.LeaseKey)
+		if leaseKey == "" && w.Elector != nil {
+			leaseKey = w.Elector.Key()
+		}
 		r := Route{
 			Name:       w.Name,
 			Protocol:   w.Protocol,
 			Mode:       ModePinnedWriter,
 			EntryPoint: w.EntryPoint,
-			LeaseKey:   w.Elector.Key(),
+			LeaseKey:   leaseKey,
 		}
-		dec, err := w.Elector.Reconcile(ctx)
-		if err != nil {
-			// FAIL CLOSED: emit zero writer backends and drain all connections!
+		failClosed := func(msg string) {
 			r.FencedClosed = true
-			r.Error = err.Error()
-			p.tracker.AdvanceEpoch(w.Name, 0)
+			r.Error = msg
+			p.tracker.Fence(w.Name)
 			routes[w.Name] = r
+		}
+
+		var wl lease.WriterLease
+		if w.Store != nil {
+			// Read-only observer path: NEVER mutates or claims a writer lease.
+			rec, err := w.Store.Get(ctx, leaseKey)
+			if err != nil {
+				failClosed(fmt.Sprintf("lease store read failed: %v", err))
+				continue
+			}
+			if !rec.Exists {
+				failClosed("no active writer lease")
+				continue
+			}
+			wl = rec.Lease
+			if wl.Key == "" {
+				wl.Key = leaseKey
+			}
+		} else {
+			dec, err := w.Elector.Reconcile(ctx)
+			if err != nil {
+				failClosed(err.Error())
+				continue
+			}
+			if isUnhealthyElectorSource(dec.Source) {
+				failClosed(fmt.Sprintf("writer lease not active (source=%s)", dec.Source))
+				continue
+			}
+			wl = dec.Lease
+		}
+
+		if wl.Key != leaseKey {
+			failClosed(fmt.Sprintf("lease key mismatch got %q want %q", wl.Key, leaseKey))
+			continue
+		}
+		if wl.Epoch == 0 || wl.Node == "" || wl.Addr == "" {
+			failClosed("incomplete writer lease (missing epoch, node, or addr)")
+			continue
+		}
+		// FAIL CLOSED on expired or un-bounded lease.
+		if !now.Before(wl.ExpiresAt) {
+			failClosed(fmt.Sprintf("writer lease expired at %s", wl.ExpiresAt.UTC().Format(time.RFC3339)))
 			continue
 		}
 		if w.Authority != nil {
-			if certErr := w.Authority.VerifyLeaseCert(dec.Lease.QuasarCert); certErr != nil {
-				r.FencedClosed = true
-				r.Error = certErr.Error()
-				p.tracker.AdvanceEpoch(w.Name, 0)
-				routes[w.Name] = r
+			if certErr := w.Authority.VerifyBoundLeaseGrant(wl.QuasarCert, wl.ToHaLease()); certErr != nil {
+				failClosed(certErr.Error())
 				continue
 			}
 		}
-		if fenceErr := p.fences.Admit(dec.Lease.ToHaLease()); fenceErr != nil {
-			r.FencedClosed = true
-			r.Error = fenceErr.Error()
-			p.tracker.AdvanceEpoch(w.Name, 0)
-			routes[w.Name] = r
+		if fenceErr := p.fences.Admit(wl.ToHaLease()); fenceErr != nil {
+			failClosed(fenceErr.Error())
 			continue
 		}
-		// Advance epoch fence on connection tracker (closes stale epoch sockets).
-		p.tracker.AdvanceEpoch(w.Name, dec.Lease.Epoch)
+
+		targetAddr, portErr := rewriteTargetPort(wl.Addr, w.TargetPort)
+		if portErr != nil {
+			failClosed(portErr.Error())
+			continue
+		}
 
 		healthy := true
-		if w.Probe != nil && dec.Lease.Addr != "" {
-			healthy = w.Probe(dec.Lease.Addr)
+		if w.Probe != nil {
+			healthy = w.Probe(targetAddr)
 		}
-		r.WriterEpoch = dec.Lease.Epoch
-		r.QuasarCert = dec.Lease.QuasarCert
-		if healthy && dec.Lease.Addr != "" {
+		r.WriterEpoch = wl.Epoch
+		r.ExpiresAt = wl.ExpiresAt.UTC()
+		r.QuasarCert = wl.QuasarCert
+		if healthy {
+			// Advance epoch fence on connection tracker (closes stale epoch sockets).
+			p.tracker.AdvanceEpoch(w.Name, wl.Epoch)
 			r.Backends = []Backend{{
-				NodeID:  dec.Lease.Node,
-				Address: dec.Lease.Addr,
+				NodeID:  wl.Node,
+				Address: targetAddr,
 				Healthy: true,
 				Weight:  1,
 			}}
 		} else {
-			r.FencedClosed = true
-			r.Error = "active lease holder failed live probe"
+			failClosed("active lease holder failed live probe")
+			continue
 		}
 		routes[w.Name] = r
 	}

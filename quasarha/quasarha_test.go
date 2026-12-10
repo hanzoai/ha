@@ -156,3 +156,87 @@ func TestQuasarLeaseProviderImplementsHaLeases(t *testing.T) {
 		t.Fatalf("expected verified latest certificate")
 	}
 }
+
+func TestNewVerifierPublicKeyOnlyAndVerifyBoundLeaseGrant(t *testing.T) {
+	_, signers := makeLocalVoters(t, 3)
+	signerAuth, err := NewAuthority(AuthorityConfig{
+		Domain:  DomainDataSQL,
+		Profile: topology.ProfileCFT3,
+		Voters:  signers,
+	})
+	if err != nil {
+		t.Fatalf("NewAuthority: %v", err)
+	}
+
+	pubVoters := make([]PublicVoter, len(signers))
+	for i, s := range signers {
+		pubVoters[i] = PublicVoterFromSigner(s)
+	}
+
+	verifier, err := NewVerifier(pubVoters, DomainDataSQL)
+	if err != nil {
+		t.Fatalf("NewVerifier(CFT3): %v", err)
+	}
+	if verifier.ValidatorSetRoot() != signerAuth.ValidatorSetRoot() {
+		t.Fatalf("validator set root mismatch between signer and verify-only authority")
+	}
+
+	ctx := context.Background()
+	l1 := ha.Lease{Key: "/hanzo/ha/pg/writer", Owner: ha.Member{ID: "pg-1", Addr: "10.0.0.1:5432"}, Round: 1}
+
+	// Verify-only authority MUST refuse signing.
+	if _, err := verifier.CertifyLease(ctx, l1); !errors.Is(err, ErrVerifyOnlyAuthority) {
+		t.Fatalf("expected ErrVerifyOnlyAuthority on CertifyLease, got %v", err)
+	}
+	if _, err := verifier.CertifyCheckpoint(ctx, l1); !errors.Is(err, ErrVerifyOnlyAuthority) {
+		t.Fatalf("expected ErrVerifyOnlyAuthority on CertifyCheckpoint, got %v", err)
+	}
+
+	// Valid lease grant signed by quorum MUST verify via public-key-only verifier.
+	cert, err := signerAuth.CertifyLease(ctx, l1)
+	if err != nil {
+		t.Fatalf("CertifyLease: %v", err)
+	}
+	if err := verifier.VerifyBoundLeaseGrant(cert, l1); err != nil {
+		t.Fatalf("VerifyBoundLeaseGrant(valid): %v", err)
+	}
+
+	// Cert substitution for a different lease (different owner or epoch) MUST fail.
+	otherLease := ha.Lease{Key: "/hanzo/ha/pg/writer", Owner: ha.Member{ID: "pg-2", Addr: "10.0.0.2:5432"}, Round: 1}
+	if err := verifier.VerifyBoundLeaseGrant(cert, otherLease); !errors.Is(err, ErrCertInvalid) {
+		t.Fatalf("expected ErrCertInvalid on lease substitution, got %v", err)
+	}
+
+	// Checkpoint cert MUST be rejected by VerifyBoundLeaseGrant.
+	ckptCert, err := signerAuth.CertifyCheckpoint(ctx, l1)
+	if err != nil {
+		t.Fatalf("CertifyCheckpoint: %v", err)
+	}
+	if err := verifier.VerifyBoundLeaseGrant(ckptCert, l1); !errors.Is(err, ErrCertInvalid) {
+		t.Fatalf("expected ErrCertInvalid on QCTypeChainCheckpoint substitution, got %v", err)
+	}
+
+	// Domain mismatch verifier MUST reject SQL cert.
+	kvVerifier, err := NewVerifier(pubVoters, DomainDataKV)
+	if err != nil {
+		t.Fatalf("NewVerifier(KV): %v", err)
+	}
+	if err := kvVerifier.VerifyBoundLeaseGrant(cert, l1); !errors.Is(err, ErrCertInvalid) {
+		t.Fatalf("expected ErrCertInvalid on cross-domain verification, got %v", err)
+	}
+
+	// Explicit WithProfile option works for 5-voter CFT5.
+	_, signers5 := makeLocalVoters(t, 5)
+	pub5 := make([]PublicVoter, len(signers5))
+	for i, s := range signers5 {
+		pub5[i] = PublicVoterFromSigner(s)
+	}
+	cft5Verifier, err := NewVerifier(pub5, DomainDataKV, WithProfile(topology.ProfileCFT5))
+	if err != nil {
+		t.Fatalf("NewVerifier(CFT5): %v", err)
+	}
+	if cft5Verifier.Profile().Name != topology.ProfileCFT5.Name {
+		t.Fatalf("expected profile %s, got %s", topology.ProfileCFT5.Name, cft5Verifier.Profile().Name)
+	}
+}
+
