@@ -16,6 +16,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -109,6 +110,8 @@ var (
 	ErrFenceFailed             = errors.New("adapters/sql: outgoing primary fencing failed")
 	ErrFenceVerificationFailed = errors.New("adapters/sql: fence write-rejection probe failed")
 	ErrFenceEpochNotFound      = errors.New("adapters/sql: mutation fence row missing (fail-closed)")
+	ErrNoEligibleStandby       = errors.New("adapters/sql: no eligible standby candidate for promotion")
+	ErrInvalidLSN              = errors.New("adapters/sql: invalid PostgreSQL WAL LSN")
 )
 
 // ReplicationStatus captures PostgreSQL synchronous standby readiness.
@@ -525,8 +528,9 @@ func (c *SQLCoordinator) TerminateStaleBackends(ctx context.Context, exec SQLExe
 //  1. Reads authoritative quorum lease.
 //  2. Enforces DurabilityPolicy (FinancialSyncStrict fail-closed).
 //  3. Fences outgoing primary and verifies write rejection BEFORE promotion.
-//  4. Promotes candidate standby.
-//  5. Certifies incremented WriterEpoch with Quasar PQ consensus and commits CAS.
+//  4. Certifies incremented WriterEpoch with Quasar PQ consensus (fails closed on minority partition).
+//  5. Commits atomic CAS to the quorum lease store (at most one winner per epoch).
+//  6. Promotes candidate standby ONLY AFTER quorum certification and CAS commit succeed.
 func (c *SQLCoordinator) Promote(
 	ctx context.Context,
 	candidate ha.Member,
@@ -575,12 +579,6 @@ func (c *SQLCoordinator) Promote(
 		proofHash = proof.ProofHash
 	}
 
-	if c.promoter != nil {
-		if err := c.promoter.PromoteStandby(ctx, candidate.ID, nextEpoch, dur); err != nil {
-			return SQLPromotionResult{}, err
-		}
-	}
-
 	next := lease.WriterLease{
 		Key:              c.key,
 		Node:             candidate.ID,
@@ -592,6 +590,9 @@ func (c *SQLCoordinator) Promote(
 		FencingProofHash: proofHash,
 	}
 	if c.authority != nil {
+		if c.authority.Domain() != quasarha.DomainDataSQL {
+			return SQLPromotionResult{}, fmt.Errorf("%w: non-SQL certificate authority", quasarha.ErrCertInvalid)
+		}
 		cert, err := c.authority.CertifyLease(ctx, next.ToHaLease())
 		if err != nil {
 			return SQLPromotionResult{}, err
@@ -614,10 +615,160 @@ func (c *SQLCoordinator) Promote(
 	if err := c.fence.Admit(next.ToHaLease()); err != nil {
 		return SQLPromotionResult{}, err
 	}
+
+	if c.promoter != nil {
+		if err := c.promoter.PromoteStandby(ctx, candidate.ID, nextEpoch, dur); err != nil {
+			return SQLPromotionResult{}, err
+		}
+	}
+
 	return SQLPromotionResult{
 		Lease:           next,
 		PreviousPrimary: prevPrimary,
 		FencingProof:    proofPtr,
 		Durability:      dur,
 	}, nil
+}
+
+// ParsePGWALSN parses a standard PostgreSQL WAL LSN string ("XXXXXXXX/YYYYYYYY")
+// into a monotonically comparable uint64 offset.
+func ParsePGWALSN(lsn string) (uint64, error) {
+	s := strings.TrimSpace(lsn)
+	parts := strings.Split(s, "/")
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" || len(parts[0]) > 8 || len(parts[1]) > 8 {
+		return 0, fmt.Errorf("%w: %q", ErrInvalidLSN, lsn)
+	}
+	hi, err := strconv.ParseUint(parts[0], 16, 32)
+	if err != nil {
+		return 0, fmt.Errorf("%w: %q: %v", ErrInvalidLSN, lsn, err)
+	}
+	lo, err := strconv.ParseUint(parts[1], 16, 32)
+	if err != nil {
+		return 0, fmt.Errorf("%w: %q: %v", ErrInvalidLSN, lsn, err)
+	}
+	return (hi << 32) | lo, nil
+}
+
+// StandbyCandidate describes a PostgreSQL standby evaluated for automatic promotion.
+type StandbyCandidate struct {
+	Member      ha.Member `json:"member"`
+	TimelineID  uint32    `json:"timeline_id"`
+	ReplayLSN   string    `json:"replay_lsn"`
+	Healthy     bool      `json:"healthy"`
+	Synchronous bool      `json:"synchronous"`
+	InRecovery  bool      `json:"in_recovery"`
+}
+
+// SelectPromotionCandidate deterministically picks the highest-LSN healthy
+// standby in recovery. When expectedTimeline > 0, standbys on divergent
+// timelines are excluded (fail-closed). Ties at identical LSN prefer a
+// synchronous standby, then lexicographically smallest Member.ID.
+func SelectPromotionCandidate(candidates []StandbyCandidate, expectedTimeline uint32) (StandbyCandidate, error) {
+	var (
+		best    StandbyCandidate
+		bestLSN uint64
+		found   bool
+	)
+	for _, cand := range candidates {
+		if cand.Member.ID == "" || !cand.Healthy || !cand.InRecovery {
+			continue
+		}
+		if expectedTimeline > 0 && cand.TimelineID != expectedTimeline {
+			continue
+		}
+		lsn, err := ParsePGWALSN(cand.ReplayLSN)
+		if err != nil {
+			continue
+		}
+		if !found ||
+			lsn > bestLSN ||
+			(lsn == bestLSN && cand.Synchronous && !best.Synchronous) ||
+			(lsn == bestLSN && cand.Synchronous == best.Synchronous && cand.Member.ID < best.Member.ID) {
+			best = cand
+			bestLSN = lsn
+			found = true
+		}
+	}
+	if !found {
+		return StandbyCandidate{}, ErrNoEligibleStandby
+	}
+	return best, nil
+}
+
+// PromoteBestStandby selects the highest-LSN eligible standby on expectedTimeline
+// and executes a fenced, Quasar-certified Promote failover to it.
+func (c *SQLCoordinator) PromoteBestStandby(
+	ctx context.Context,
+	candidates []StandbyCandidate,
+	expectedTimeline uint32,
+	status ReplicationStatus,
+	override *OperatorOverride,
+) (SQLPromotionResult, error) {
+	best, err := SelectPromotionCandidate(candidates, expectedTimeline)
+	if err != nil {
+		return SQLPromotionResult{}, err
+	}
+	return c.Promote(ctx, best.Member, status, override)
+}
+
+// SQLStandbyRejoiner reconfigures a fenced former primary to follow the
+// current authoritative primary as a read-only streaming standby (e.g., via
+// pg_rewind + standby.signal + primary_conninfo).
+type SQLStandbyRejoiner interface {
+	ConfigureStandby(ctx context.Context, nodeID string, primary lease.WriterLease) error
+}
+
+// RejoinAsStandby safely reintegrates a demoted or previously partitioned
+// former primary as a read-only streaming standby following the current
+// Quasar-certified authoritative primary without allowing split-brain writes.
+func (c *SQLCoordinator) RejoinAsStandby(
+	ctx context.Context,
+	formerPrimary ha.Member,
+	rejoiner SQLStandbyRejoiner,
+) (lease.WriterLease, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if formerPrimary.ID == "" || rejoiner == nil {
+		return lease.WriterLease{}, fmt.Errorf("%w: former primary ID and rejoiner required", lease.ErrInvalidConfig)
+	}
+	rec, err := c.store.Get(ctx, c.key)
+	if err != nil {
+		return lease.WriterLease{}, err
+	}
+	if !rec.Exists || rec.Lease.Key != c.key {
+		return lease.WriterLease{}, fmt.Errorf("%w: no authoritative SQL primary to follow", lease.ErrNotLeaseHolder)
+	}
+	current := rec.Lease
+	now := c.now().UTC()
+	if !now.Before(current.ExpiresAt) {
+		return lease.WriterLease{}, fmt.Errorf("%w: authoritative SQL primary lease expired", lease.ErrNotLeaseHolder)
+	}
+	if c.authority != nil {
+		if c.authority.Domain() != quasarha.DomainDataSQL {
+			return lease.WriterLease{}, fmt.Errorf("%w: non-SQL certificate authority", quasarha.ErrCertInvalid)
+		}
+		if err := c.authority.VerifyBoundLeaseGrant(current.QuasarCert, current.ToHaLease()); err != nil {
+			return lease.WriterLease{}, err
+		}
+	}
+	if formerPrimary.ID == current.Node {
+		return lease.WriterLease{}, fmt.Errorf("%w: %s is already the authoritative primary at epoch %d", lease.ErrInvalidConfig, formerPrimary.ID, current.Epoch)
+	}
+	if c.fencer != nil {
+		proof, err := c.fencer.Fence(ctx, formerPrimary.ID)
+		if err != nil {
+			return lease.WriterLease{}, err
+		}
+		if !proof.Verified || !proof.WritesRejected || proof.ProofHash == "" {
+			return lease.WriterLease{}, fmt.Errorf("%w: unverified fencing proof before standby rejoin for %s", ErrFenceVerificationFailed, formerPrimary.ID)
+		}
+	}
+	if err := rejoiner.ConfigureStandby(ctx, formerPrimary.ID, current); err != nil {
+		return lease.WriterLease{}, err
+	}
+	if err := c.fence.Admit(current.ToHaLease()); err != nil {
+		return lease.WriterLease{}, err
+	}
+	return current, nil
 }
