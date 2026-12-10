@@ -40,7 +40,56 @@ const (
 	) terminated`
 	sqlShowReadOnly      = "SHOW default_transaction_read_only"
 	sqlWriteProbeTempTbl = "CREATE TEMP TABLE _hanzo_fence_probe (id integer)"
+
+	// FenceSchemaDDL creates the monotonic PostgreSQL mutation-boundary fence table.
+	FenceSchemaDDL = `CREATE TABLE IF NOT EXISTS hanzo_ha_fence (
+	service TEXT PRIMARY KEY,
+	epoch BIGINT NOT NULL CHECK (epoch > 0),
+	owner TEXT NOT NULL,
+	updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+)`
+
+	sqlAdvanceFence = `INSERT INTO hanzo_ha_fence (service, epoch, owner, updated_at)
+VALUES ($1, $2, $3, NOW())
+ON CONFLICT (service) DO UPDATE
+  SET epoch = EXCLUDED.epoch,
+      owner = EXCLUDED.owner,
+      updated_at = NOW()
+WHERE hanzo_ha_fence.epoch < EXCLUDED.epoch
+RETURNING epoch, owner`
+
+	sqlAssertFenceEpoch = `SELECT epoch, owner
+FROM hanzo_ha_fence
+WHERE service = $1
+FOR SHARE`
+
+	sqlTerminateStaleWriters = `SELECT count(*) FROM (
+	SELECT pg_terminate_backend(pid)
+	FROM pg_stat_activity
+	WHERE pid <> pg_backend_pid()
+	  AND datname IS NOT NULL
+	  AND backend_type = 'client backend'
+	  AND application_name <> $1
+	  AND NOT EXISTS (
+		  SELECT 1 FROM pg_roles r WHERE r.rolname = pg_stat_activity.usename AND r.rolsuper
+	  )
+) terminated`
 )
+
+// AdvanceFenceSQL returns the parameterized PostgreSQL statement that
+// monotonically advances the fence row for ($1=service, $2=epoch, $3=owner).
+// Returns no rows when the database already holds an epoch >= $2.
+func AdvanceFenceSQL() string { return sqlAdvanceFence }
+
+// AssertFenceEpochSQL returns the parameterized PostgreSQL statement that
+// locks the fence row FOR SHARE inside a mutation transaction and returns
+// the authoritative (epoch, owner) for ($1=service).
+func AssertFenceEpochSQL() string { return sqlAssertFenceEpoch }
+
+// TerminateStaleWritersSQL returns the parameterized PostgreSQL statement
+// that terminates non-superuser client backends whose application_name does
+// not match the current fenced writer identifier ($1).
+func TerminateStaleWritersSQL() string { return sqlTerminateStaleWriters }
 
 // DurabilityMode governs commit-durability checks during SQL failovers.
 type DurabilityMode string
@@ -59,6 +108,7 @@ var (
 	ErrOverrideExpired         = errors.New("adapters/sql: operator durability override expired")
 	ErrFenceFailed             = errors.New("adapters/sql: outgoing primary fencing failed")
 	ErrFenceVerificationFailed = errors.New("adapters/sql: fence write-rejection probe failed")
+	ErrFenceEpochNotFound      = errors.New("adapters/sql: mutation fence row missing (fail-closed)")
 )
 
 // ReplicationStatus captures PostgreSQL synchronous standby readiness.
@@ -193,6 +243,14 @@ func (p FencingProof) ComputeHash() string {
 // SQLFencer isolates an outgoing SQL primary and returns a verified FencingProof.
 type SQLFencer interface {
 	Fence(ctx context.Context, nodeID string) (FencingProof, error)
+}
+
+// SQLMutationFencer enforces monotonic epoch fencing at the PostgreSQL
+// transaction boundary and terminates non-fenced writer backends.
+type SQLMutationFencer interface {
+	AdvanceFence(ctx context.Context, exec SQLExecutor, service string, wl lease.WriterLease) error
+	EnforceMutationFence(ctx context.Context, tx SQLExecutor, service string, wl lease.WriterLease) error
+	TerminateStaleBackends(ctx context.Context, exec SQLExecutor, fencedAppName string) (int, error)
 }
 
 // SQLRow abstracts a single scanned SQL row (satisfied by *sql.Row).
@@ -392,6 +450,75 @@ func (c *SQLCoordinator) CheckMutationContext(ctx context.Context, wl lease.Writ
 		}
 	}
 	return c.fence.Admit(current.ToHaLease())
+}
+
+// AdvanceFence verifies the caller's lease against the authoritative store and
+// atomically advances the monotonic hanzo_ha_fence row in PostgreSQL. It fails
+// closed if the store is unavailable, the lease is stale/invalid, or the DB
+// already holds an epoch >= wl.Epoch.
+func (c *SQLCoordinator) AdvanceFence(ctx context.Context, exec SQLExecutor, service string, wl lease.WriterLease) error {
+	if exec == nil || strings.TrimSpace(service) == "" {
+		return fmt.Errorf("%w: sql executor and service name required", lease.ErrInvalidConfig)
+	}
+	if err := c.CheckMutationContext(ctx, wl); err != nil {
+		return err
+	}
+	var dbEpoch uint64
+	var dbOwner string
+	err := exec.QueryRowContext(ctx, AdvanceFenceSQL(), service, wl.Epoch, wl.Node).Scan(&dbEpoch, &dbOwner)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("%w: database fence epoch already >= %d for %s", ha.ErrStaleRound, wl.Epoch, service)
+		}
+		return fmt.Errorf("%w: advance fence for %s: %v", ErrFenceFailed, service, err)
+	}
+	if dbEpoch != wl.Epoch || dbOwner != wl.Node {
+		return fmt.Errorf("%w: fence advance mismatch got (%d,%s) want (%d,%s)", ha.ErrStaleRound, dbEpoch, dbOwner, wl.Epoch, wl.Node)
+	}
+	return nil
+}
+
+// EnforceMutationFence verifies the writer lease against the authoritative
+// lease store (and Quasar authority if configured) AND locks/verifies the
+// monotonic hanzo_ha_fence epoch inside the active SQL transaction tx.
+// Fails closed if the store is unavailable, the fence row is missing,
+// wl.Epoch < current DB epoch (or != current DB epoch), or owner mismatches.
+func (c *SQLCoordinator) EnforceMutationFence(ctx context.Context, tx SQLExecutor, service string, wl lease.WriterLease) error {
+	if tx == nil || strings.TrimSpace(service) == "" {
+		return fmt.Errorf("%w: sql transaction and service name required", lease.ErrInvalidConfig)
+	}
+	if err := c.CheckMutationContext(ctx, wl); err != nil {
+		return err
+	}
+	var dbEpoch uint64
+	var dbOwner string
+	err := tx.QueryRowContext(ctx, AssertFenceEpochSQL(), service).Scan(&dbEpoch, &dbOwner)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("%w: service %s", ErrFenceEpochNotFound, service)
+		}
+		return fmt.Errorf("%w: assert fence epoch for %s: %v", ErrFenceFailed, service, err)
+	}
+	if wl.Epoch < dbEpoch || wl.Epoch != dbEpoch {
+		return fmt.Errorf("%w: sql transaction epoch %d does not match database fence epoch %d", ha.ErrStaleRound, wl.Epoch, dbEpoch)
+	}
+	if dbOwner != wl.Node {
+		return fmt.Errorf("%w: sql fence owner %q does not match lease node %q", lease.ErrNotLeaseHolder, dbOwner, wl.Node)
+	}
+	return nil
+}
+
+// TerminateStaleBackends executes pg_terminate_backend on non-superuser client
+// backends whose application_name does not match fencedAppName.
+func (c *SQLCoordinator) TerminateStaleBackends(ctx context.Context, exec SQLExecutor, fencedAppName string) (int, error) {
+	if exec == nil || strings.TrimSpace(fencedAppName) == "" {
+		return 0, fmt.Errorf("%w: sql executor and fenced application_name required", lease.ErrInvalidConfig)
+	}
+	var terminated int
+	if err := exec.QueryRowContext(ctx, TerminateStaleWritersSQL(), fencedAppName).Scan(&terminated); err != nil {
+		return 0, fmt.Errorf("%w: terminate stale writers: %v", ErrFenceFailed, err)
+	}
+	return terminated, nil
 }
 
 // Promote executes a split-brain-safe PostgreSQL failover:

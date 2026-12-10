@@ -10,6 +10,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -479,5 +480,193 @@ func TestSQLMutationRejectsStaleLeaseAfterRestartAndUnavailableStore(t *testing.
 	now = current.ExpiresAt
 	if coord.CheckMutation(current) == nil {
 		t.Fatal("expired lease admitted")
+	}
+}
+
+type fakeFenceRow struct {
+	vals []any
+	err  error
+}
+
+func (r fakeFenceRow) Scan(dest ...any) error {
+	if r.err != nil {
+		return r.err
+	}
+	for i, d := range dest {
+		switch p := d.(type) {
+		case *uint64:
+			*p = r.vals[i].(uint64)
+		case *string:
+			*p = r.vals[i].(string)
+		case *int:
+			*p = r.vals[i].(int)
+		}
+	}
+	return nil
+}
+
+type fakeFenceDB struct {
+	mu              sync.Mutex
+	fences          map[string]struct{ epoch uint64; owner string }
+	lastFencedApp   string
+	terminatedCount int
+}
+
+func newFakeFenceDB() *fakeFenceDB {
+	return &fakeFenceDB{
+		fences:          make(map[string]struct{ epoch uint64; owner string }),
+		terminatedCount: 3,
+	}
+}
+
+func (db *fakeFenceDB) ExecContext(_ context.Context, _ string, _ ...any) (sql.Result, error) {
+	return nil, nil
+}
+
+func (db *fakeFenceDB) QueryRowContext(_ context.Context, query string, args ...any) SQLRow {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+
+	switch query {
+	case AdvanceFenceSQL():
+		svc := args[0].(string)
+		epoch := args[1].(uint64)
+		owner := args[2].(string)
+		cur, exists := db.fences[svc]
+		if exists && cur.epoch >= epoch {
+			return fakeFenceRow{err: sql.ErrNoRows}
+		}
+		db.fences[svc] = struct{ epoch uint64; owner string }{epoch: epoch, owner: owner}
+		return fakeFenceRow{vals: []any{epoch, owner}}
+	case AssertFenceEpochSQL():
+		svc := args[0].(string)
+		cur, exists := db.fences[svc]
+		if !exists {
+			return fakeFenceRow{err: sql.ErrNoRows}
+		}
+		return fakeFenceRow{vals: []any{cur.epoch, cur.owner}}
+	case TerminateStaleWritersSQL():
+		db.lastFencedApp = args[0].(string)
+		return fakeFenceRow{vals: []any{db.terminatedCount}}
+	default:
+		return fakeFenceRow{err: fmt.Errorf("unexpected query: %s", query)}
+	}
+}
+
+func TestSQLMutationBoundaryEpochFencing(t *testing.T) {
+	var _ SQLMutationFencer = (*SQLCoordinator)(nil)
+
+	// Verify DDL and SQL helper clauses.
+	for _, want := range []string{"CREATE TABLE IF NOT EXISTS hanzo_ha_fence", "service TEXT PRIMARY KEY", "epoch BIGINT NOT NULL", "owner TEXT NOT NULL", "updated_at TIMESTAMPTZ NOT NULL"} {
+		if !strings.Contains(FenceSchemaDDL, want) {
+			t.Fatalf("FenceSchemaDDL missing %q", want)
+		}
+	}
+	if !strings.Contains(AdvanceFenceSQL(), "WHERE hanzo_ha_fence.epoch < EXCLUDED.epoch") {
+		t.Fatalf("AdvanceFenceSQL missing monotonic guard: %s", AdvanceFenceSQL())
+	}
+	if !strings.Contains(AssertFenceEpochSQL(), "FOR SHARE") {
+		t.Fatalf("AssertFenceEpochSQL missing FOR SHARE lock: %s", AssertFenceEpochSQL())
+	}
+	if !strings.Contains(TerminateStaleWritersSQL(), "pg_terminate_backend(pid)") || !strings.Contains(TerminateStaleWritersSQL(), "application_name <> $1") {
+		t.Fatalf("TerminateStaleWritersSQL missing termination predicate: %s", TerminateStaleWritersSQL())
+	}
+
+	ctx := context.Background()
+	store := lease.NewMemoryStore("quorum")
+	_, auth := buildTestAuthority(t, quasarha.DomainDataSQL, topology.ProfileCFT3)
+	now := time.Date(2026, 12, 10, 6, 0, 0, 0, time.UTC)
+	const service = "pg18-cloud"
+	const key = "/hanzo/ha/pg/writer"
+
+	coord, err := NewSQLCoordinator(SQLCoordinatorConfig{
+		ServiceKey: key,
+		Store:      store,
+		Authority:  auth,
+		Now:        func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewSQLCoordinator: %v", err)
+	}
+
+	makeLease := func(node, addr string, epoch uint64) lease.WriterLease {
+		wl := lease.WriterLease{
+			Key:       key,
+			Node:      node,
+			Addr:      addr,
+			Epoch:     epoch,
+			ExpiresAt: now.Add(time.Minute),
+		}
+		cert, err := auth.CertifyLease(ctx, wl.ToHaLease())
+		if err != nil {
+			t.Fatalf("CertifyLease: %v", err)
+		}
+		wl.QuasarCert = cert
+		return wl
+	}
+
+	db := newFakeFenceDB()
+	l1 := makeLease("dgx", "10.0.0.19:5432", 1)
+	ok, rev, err := store.Create(ctx, key, l1)
+	if err != nil || !ok {
+		t.Fatalf("seed lease epoch 1: ok=%t err=%v", ok, err)
+	}
+
+	// Uninitialized DB fence row must fail closed.
+	if err := coord.EnforceMutationFence(ctx, db, service, l1); !errors.Is(err, ErrFenceEpochNotFound) {
+		t.Fatalf("expected ErrFenceEpochNotFound before AdvanceFence, got %v", err)
+	}
+
+	// Monotonic advance to epoch 1 succeeds; duplicate advance to epoch 1 fails closed.
+	if err := coord.AdvanceFence(ctx, db, service, l1); err != nil {
+		t.Fatalf("AdvanceFence(1): %v", err)
+	}
+	if err := coord.AdvanceFence(ctx, db, service, l1); !errors.Is(err, ha.ErrStaleRound) {
+		t.Fatalf("expected ErrStaleRound on duplicate epoch 1 advance, got %v", err)
+	}
+
+	// Mutation boundary admits valid epoch 1.
+	if err := coord.EnforceMutationFence(ctx, db, service, l1); err != nil {
+		t.Fatalf("EnforceMutationFence(1): %v", err)
+	}
+
+	// Store outage fails closed at the mutation boundary even while DB fence matches.
+	store.SetAvailable(false)
+	if err := coord.EnforceMutationFence(ctx, db, service, l1); err == nil {
+		t.Fatal("expected EnforceMutationFence to fail closed during store outage")
+	}
+	store.SetAvailable(true)
+
+	// Failover to epoch 2 on evo: DB fence advances monotonically to 2.
+	l2 := makeLease("evo", "10.0.0.57:5432", 2)
+	ok, _, err = store.CompareAndSwap(ctx, key, rev.ModRev, l2)
+	if err != nil || !ok {
+		t.Fatalf("CAS lease epoch 2: ok=%t err=%v", ok, err)
+	}
+	if err := coord.AdvanceFence(ctx, db, service, l2); err != nil {
+		t.Fatalf("AdvanceFence(2): %v", err)
+	}
+
+	// Stale epoch 1 writer is rejected at mutation boundary; epoch 2 writer is admitted.
+	if err := coord.EnforceMutationFence(ctx, db, service, l1); !errors.Is(err, ha.ErrStaleRound) {
+		t.Fatalf("expected ErrStaleRound for stale epoch 1, got %v", err)
+	}
+	if err := coord.EnforceMutationFence(ctx, db, service, l2); err != nil {
+		t.Fatalf("EnforceMutationFence(2): %v", err)
+	}
+
+	// Simulate DB already advanced ahead of lease store (e.g. out-of-band promotion to epoch 3).
+	db.fences[service] = struct{ epoch uint64; owner string }{epoch: 3, owner: "van"}
+	if err := coord.EnforceMutationFence(ctx, db, service, l2); !errors.Is(err, ha.ErrStaleRound) {
+		t.Fatalf("expected ErrStaleRound when lease epoch 2 < DB fence epoch 3, got %v", err)
+	}
+
+	// Stale backend termination SQL executes with fenced application_name.
+	n, err := coord.TerminateStaleBackends(ctx, db, "hanzo-writer-epoch-2")
+	if err != nil || n != 3 || db.lastFencedApp != "hanzo-writer-epoch-2" {
+		t.Fatalf("TerminateStaleBackends = (%d, %v) app=%q", n, err, db.lastFencedApp)
+	}
+	if _, err := coord.TerminateStaleBackends(ctx, db, ""); !errors.Is(err, lease.ErrInvalidConfig) {
+		t.Fatalf("expected ErrInvalidConfig for empty fencedAppName, got %v", err)
 	}
 }
