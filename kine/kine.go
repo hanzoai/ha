@@ -1,0 +1,243 @@
+// Copyright 2025-2026 Hanzo AI Inc. All Rights Reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+
+// Package kine provides Hanzo HA v1's Kubernetes compatibility adapter over
+// hanzoai/kine (etcd v3 gRPC KV.Txn ModRevision CAS backed by Quasar+ZAP).
+//
+// Canonical coordination lives in github.com/hanzoai/ha (backed by native Lux
+// Quasar consensus in github.com/luxfi/consensus/protocol/quasar). hanzoai/kine
+// is retained as the Kubernetes API compatibility adapter; this package bridges
+// kine's etcd v3 Txn CAS surface onto lease.Store cleanly.
+package kine
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"time"
+
+	clientv3 "go.etcd.io/etcd/client/v3"
+
+	"github.com/hanzoai/ha/lease"
+)
+
+const (
+	defaultDialTimeout = 2 * time.Second
+	defaultRPCTimeout  = 2500 * time.Millisecond
+)
+
+// KVClient is the minimal etcd v3 KV interface required by Store, satisfied
+// directly by *clientv3.Client and mockable in unit tests without live gRPC.
+type KVClient interface {
+	Get(ctx context.Context, key string, opts ...clientv3.OpOption) (*clientv3.GetResponse, error)
+	Txn(ctx context.Context) clientv3.Txn
+	Close() error
+}
+
+// Config configures a Kine compatibility Store.
+type Config struct {
+	Endpoints   []string
+	DialTimeout time.Duration
+	RPCTimeout  time.Duration
+	// Dial optionally overrides etcd v3 client creation (useful for tests or custom TLS).
+	Dial func(endpoints []string, dialTimeout time.Duration) (KVClient, error)
+}
+
+// Store implements lease.Store against a hanzoai/kine (or etcd v3) endpoint set.
+// Because kine implements Kubernetes-compatible Txn CAS on ModRevision (and does
+// not require etcd LeaseKeepAlive), lease liveness is enforced via TTL-checked
+// JSON timestamps committed atomically with ModRevision CAS.
+type Store struct {
+	endpoints   []string
+	dialTimeout time.Duration
+	rpcTimeout  time.Duration
+	dialFn      func(endpoints []string, dialTimeout time.Duration) (KVClient, error)
+
+	mu     sync.Mutex
+	client KVClient
+}
+
+// NewStore creates a Kine-backed lease.Store for the given endpoints.
+func NewStore(cfg Config) *Store {
+	clean := make([]string, 0, len(cfg.Endpoints))
+	for _, ep := range cfg.Endpoints {
+		ep = strings.TrimSpace(ep)
+		if ep != "" {
+			clean = append(clean, ep)
+		}
+	}
+	dialTimeout := cfg.DialTimeout
+	if dialTimeout <= 0 {
+		dialTimeout = defaultDialTimeout
+	}
+	rpcTimeout := cfg.RPCTimeout
+	if rpcTimeout <= 0 {
+		rpcTimeout = defaultRPCTimeout
+	}
+	dialFn := cfg.Dial
+	if dialFn == nil {
+		dialFn = func(endpoints []string, dt time.Duration) (KVClient, error) {
+			return clientv3.New(clientv3.Config{
+				Endpoints:   endpoints,
+				DialTimeout: dt,
+			})
+		}
+	}
+	return &Store{
+		endpoints:   clean,
+		dialTimeout: dialTimeout,
+		rpcTimeout:  rpcTimeout,
+		dialFn:      dialFn,
+	}
+}
+
+func (s *Store) getClient() (KVClient, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.client != nil {
+		return s.client, nil
+	}
+	if len(s.endpoints) == 0 {
+		return nil, errors.New("kine: no endpoints configured")
+	}
+	cli, err := s.dialFn(s.endpoints, s.dialTimeout)
+	if err != nil {
+		return nil, err
+	}
+	s.client = cli
+	return cli, nil
+}
+
+func (s *Store) resetClient() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.client != nil {
+		_ = s.client.Close()
+		s.client = nil
+	}
+}
+
+// Close shuts down the underlying etcd v3 / kine gRPC connection.
+func (s *Store) Close() { s.resetClient() }
+
+// Get reads the current lease record for key from hanzoai/kine.
+func (s *Store) Get(ctx context.Context, key string) (lease.Record, error) {
+	cli, err := s.getClient()
+	if err != nil {
+		return lease.Record{}, err
+	}
+	rctx, cancel := context.WithTimeout(ctx, s.rpcTimeout)
+	defer cancel()
+	resp, err := cli.Get(rctx, key)
+	if err != nil {
+		s.resetClient()
+		return lease.Record{}, err
+	}
+	if len(resp.Kvs) == 0 {
+		return lease.Record{Exists: false}, nil
+	}
+	var wl lease.WriterLease
+	if err := json.Unmarshal(resp.Kvs[0].Value, &wl); err != nil {
+		return lease.Record{}, fmt.Errorf("kine: unmarshal lease %q: %w", key, err)
+	}
+	if wl.Key == "" {
+		wl.Key = key
+	}
+	return lease.Record{
+		Lease:  wl,
+		ModRev: resp.Kvs[0].ModRevision,
+		Exists: true,
+	}, nil
+}
+
+// Create executes a kine-compatible create transaction:
+//
+//	If(ModRevision(key) == 0).Then(OpPut(key, json))
+func (s *Store) Create(ctx context.Context, key string, next lease.WriterLease) (bool, lease.Record, error) {
+	cli, err := s.getClient()
+	if err != nil {
+		return false, lease.Record{}, err
+	}
+	next.Key = key
+	payload, err := json.Marshal(next)
+	if err != nil {
+		return false, lease.Record{}, err
+	}
+	rctx, cancel := context.WithTimeout(ctx, s.rpcTimeout)
+	defer cancel()
+	resp, err := cli.Txn(rctx).
+		If(clientv3.Compare(clientv3.ModRevision(key), "=", 0)).
+		Then(clientv3.OpPut(key, string(payload))).
+		Commit()
+	if err != nil {
+		s.resetClient()
+		return false, lease.Record{}, err
+	}
+	if resp.Succeeded {
+		modRev := int64(1)
+		if resp.Header != nil && resp.Header.Revision > 0 {
+			modRev = resp.Header.Revision
+		}
+		return true, lease.Record{Lease: next, ModRev: modRev, Exists: true}, nil
+	}
+	cur, err := s.Get(ctx, key)
+	if err != nil {
+		return false, lease.Record{}, err
+	}
+	return false, cur, nil
+}
+
+// CompareAndSwap executes a kine-compatible atomic CAS transaction:
+//
+//	If(ModRevision(key) == expectedModRev).Then(OpPut(key, json)).Else(OpGet(key))
+func (s *Store) CompareAndSwap(ctx context.Context, key string, expectedModRev int64, next lease.WriterLease) (bool, lease.Record, error) {
+	cli, err := s.getClient()
+	if err != nil {
+		return false, lease.Record{}, err
+	}
+	next.Key = key
+	payload, err := json.Marshal(next)
+	if err != nil {
+		return false, lease.Record{}, err
+	}
+	rctx, cancel := context.WithTimeout(ctx, s.rpcTimeout)
+	defer cancel()
+	resp, err := cli.Txn(rctx).
+		If(clientv3.Compare(clientv3.ModRevision(key), "=", expectedModRev)).
+		Then(clientv3.OpPut(key, string(payload))).
+		Else(clientv3.OpGet(key)).
+		Commit()
+	if err != nil {
+		s.resetClient()
+		return false, lease.Record{}, err
+	}
+	if resp.Succeeded {
+		modRev := expectedModRev + 1
+		if resp.Header != nil && resp.Header.Revision > 0 {
+			modRev = resp.Header.Revision
+		}
+		return true, lease.Record{Lease: next, ModRev: modRev, Exists: true}, nil
+	}
+	if len(resp.Responses) > 0 && resp.Responses[0].GetResponseRange() != nil && len(resp.Responses[0].GetResponseRange().Kvs) > 0 {
+		kv := resp.Responses[0].GetResponseRange().Kvs[0]
+		var cur lease.WriterLease
+		if err := json.Unmarshal(kv.Value, &cur); err == nil {
+			if cur.Key == "" {
+				cur.Key = key
+			}
+			return false, lease.Record{Lease: cur, ModRev: kv.ModRevision, Exists: true}, nil
+		}
+	}
+	cur, err := s.Get(ctx, key)
+	if err != nil {
+		return false, lease.Record{}, err
+	}
+	return false, cur, nil
+}
+
+var _ lease.Store = (*Store)(nil)
