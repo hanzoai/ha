@@ -338,15 +338,60 @@ func NewSQLCoordinator(cfg SQLCoordinatorConfig) (*SQLCoordinator, error) {
 	}, nil
 }
 
-// CheckMutation validates a SQL write request's fenced Lease (and optional
-// Quasar PQ certificate) at the mutation boundary, rejecting stale epochs.
+// CheckMutation validates the caller's lease against the current authoritative
+// store record, not merely this process's highest previously observed epoch.
+// This is an admission check: PostgreSQL still needs a commit-boundary fence
+// and isolation of direct connections to prevent writes after admission.
 func (c *SQLCoordinator) CheckMutation(wl lease.WriterLease) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	return c.CheckMutationContext(ctx, wl)
+}
+
+// CheckMutationContext fails closed on missing, expired, mismatched or
+// unavailable ownership records, including after a coordinator restart.
+func (c *SQLCoordinator) CheckMutationContext(ctx context.Context, wl lease.WriterLease) error {
+	if wl.Key != c.key || wl.Node == "" || wl.Epoch == 0 {
+		return fmt.Errorf("%w: invalid SQL mutation lease", lease.ErrInvalidConfig)
+	}
+	rec, err := c.store.Get(ctx, c.key)
+	if err != nil {
+		return err
+	}
+	if !rec.Exists || rec.Lease.Key != c.key {
+		return fmt.Errorf("%w: no authoritative SQL writer", lease.ErrNotLeaseHolder)
+	}
+	current := rec.Lease
+	if wl.Epoch != current.Epoch {
+		return fmt.Errorf("%w: requested SQL epoch %d does not equal current %d", ha.ErrStaleRound, wl.Epoch, current.Epoch)
+	}
+	if wl.Node != current.Node || wl.Addr != current.Addr {
+		return fmt.Errorf("%w: SQL writer identity or address mismatch", lease.ErrNotLeaseHolder)
+	}
+	now := c.now().UTC()
+	if !now.Before(current.ExpiresAt) || !now.Before(wl.ExpiresAt) {
+		return fmt.Errorf("%w: SQL writer lease expired", lease.ErrNotLeaseHolder)
+	}
+	if wl.ExpiresAt.After(current.ExpiresAt) {
+		return fmt.Errorf("%w: SQL lease claims unauthorized expiration", lease.ErrNotLeaseHolder)
+	}
 	if c.authority != nil {
-		if err := c.authority.VerifyLeaseCert(wl.QuasarCert); err != nil {
-			return err
+		if c.authority.Domain() != quasarha.DomainDataSQL {
+			return fmt.Errorf("%w: non-SQL certificate authority", quasarha.ErrCertInvalid)
+		}
+		for _, item := range []lease.WriterLease{wl, current} {
+			if err := c.authority.VerifyLeaseCert(item.QuasarCert); err != nil {
+				return err
+			}
+			if item.QuasarCert.Lease != item.ToHaLease() {
+				return fmt.Errorf("%w: certificate does not bind SQL lease", quasarha.ErrCertInvalid)
+			}
+			if item.QuasarCert.Cert.QCType != quasarha.QCTypeLeaseGrant {
+				return fmt.Errorf("%w: SQL mutation requires a lease grant", quasarha.ErrCertInvalid)
+			}
 		}
 	}
-	return c.fence.Admit(wl.ToHaLease())
+	return c.fence.Admit(current.ToHaLease())
 }
 
 // Promote executes a split-brain-safe PostgreSQL failover:
