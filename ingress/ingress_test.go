@@ -170,4 +170,306 @@ func TestDynamicProviderReplacesHAProxyWithQuasarFencingAndDrain(t *testing.T) {
 	if !conn2.closed.Load() {
 		t.Fatal("active epoch-2 connection MUST be drained on quorum loss")
 	}
+	if !tracker.IsFenced("pg-primary") {
+		t.Fatal("pg-primary tracker MUST be marked fenced closed on quorum loss")
+	}
+	// BUG-HA-1 regression: registering a new epoch-2 conn while fenced closed MUST fail!
+	if err := tracker.Register("pg-primary", 2, &trackedConn{}); !errors.Is(err, ha.ErrStaleRound) {
+		t.Fatalf("expected ErrStaleRound registering while fenced closed, got %v", err)
+	}
 }
+
+func TestEpochConnectionTracker_FenceRejectsNewRegistrationsAndConcurrentRace(t *testing.T) {
+	tracker := NewEpochConnectionTracker()
+	tracker.AdvanceEpoch("pg-rw", 5)
+
+	c1 := &trackedConn{}
+	if err := tracker.Register("pg-rw", 5, c1); err != nil {
+		t.Fatalf("Register epoch 5: %v", err)
+	}
+
+	// Fence drains active connections and rejects new registrations at epoch 5.
+	if closed := tracker.Fence("pg-rw"); closed != 1 {
+		t.Fatalf("expected 1 closed connection on Fence, got %d", closed)
+	}
+	if !c1.closed.Load() {
+		t.Fatal("c1 must be closed on Fence")
+	}
+	if !tracker.IsFenced("pg-rw") {
+		t.Fatal("route must report IsFenced=true after Fence")
+	}
+	if err := tracker.Register("pg-rw", 5, &trackedConn{}); !errors.Is(err, ha.ErrStaleRound) {
+		t.Fatalf("expected ErrStaleRound on Register while fenced, got %v", err)
+	}
+
+	// Stale epoch (< 5) MUST NOT unfence the route.
+	tracker.AdvanceEpoch("pg-rw", 4)
+	if !tracker.IsFenced("pg-rw") {
+		t.Fatal("stale AdvanceEpoch(4) must not clear fenced state")
+	}
+	if err := tracker.Register("pg-rw", 4, &trackedConn{}); !errors.Is(err, ha.ErrStaleRound) {
+		t.Fatalf("expected ErrStaleRound for stale epoch 4, got %v", err)
+	}
+
+	// Strictly higher epoch (6) unfences and accepts epoch-6 connections.
+	tracker.AdvanceEpoch("pg-rw", 6)
+	if tracker.IsFenced("pg-rw") {
+		t.Fatal("AdvanceEpoch(6) should unfence route")
+	}
+	c6 := &trackedConn{}
+	if err := tracker.Register("pg-rw", 6, c6); err != nil {
+		t.Fatalf("Register epoch 6: %v", err)
+	}
+
+	// Concurrent stress for -race detector.
+	done := make(chan struct{})
+	for i := 0; i < 4; i++ {
+		go func(id int) {
+			for j := 0; j < 50; j++ {
+				conn := &trackedConn{}
+				_ = tracker.Register("pg-rw", uint64(6+j%3), conn)
+				if j%7 == 0 {
+					tracker.Fence("pg-rw")
+				} else if j%5 == 0 {
+					tracker.AdvanceEpoch("pg-rw", uint64(6+j/5))
+				}
+				tracker.Unregister("pg-rw", conn)
+			}
+			done <- struct{}{}
+		}(i)
+	}
+	for i := 0; i < 4; i++ {
+		<-done
+	}
+}
+
+func TestDynamicProvider_ReadOnlyStoreObserver_ExpiresAtAndCertBinding(t *testing.T) {
+	ctx := context.Background()
+	p1 := lease.NewMemoryStore("s1")
+	p2 := lease.NewMemoryStore("s2")
+	p3 := lease.NewMemoryStore("s3")
+	qs, err := lease.NewQuorumStore(topology.ProfileCFT3, p1, p2, p3)
+	if err != nil {
+		t.Fatalf("NewQuorumStore: %v", err)
+	}
+
+	signers := make([]quasarha.VoterSigner, 3)
+	pubVoters := make([]quasarha.PublicVoter, 3)
+	for i, name := range []string{"evo", "dgx", "van"} {
+		v, err := quasarha.GenerateVoter(name, "az-"+name, 1)
+		if err != nil {
+			t.Fatalf("GenerateVoter: %v", err)
+		}
+		signers[i] = v
+		pubVoters[i] = quasarha.PublicVoterFromSigner(v)
+	}
+
+	sqlSigner, err := quasarha.NewAuthority(quasarha.AuthorityConfig{
+		Domain:  quasarha.DomainDataSQL,
+		Profile: topology.ProfileCFT3,
+		Voters:  signers,
+	})
+	if err != nil {
+		t.Fatalf("NewAuthority(SQL): %v", err)
+	}
+	// Ingress uses a verify-only authority (no private keys).
+	sqlVerifier, err := quasarha.NewVerifier(pubVoters, quasarha.DomainDataSQL)
+	if err != nil {
+		t.Fatalf("NewVerifier(SQL): %v", err)
+	}
+
+	now := time.Date(2026, 12, 10, 7, 0, 0, 0, time.UTC)
+	const pgKey = "/hanzo/ha/pg/writer"
+
+	wl1 := lease.WriterLease{
+		Key:       pgKey,
+		Node:      "pg-1",
+		Addr:      "10.0.0.11:5432",
+		Epoch:     1,
+		TTLSec:    15,
+		UpdatedAt: now,
+		ExpiresAt: now.Add(15 * time.Second),
+	}
+	cert1, err := sqlSigner.CertifyLease(ctx, wl1.ToHaLease())
+	if err != nil {
+		t.Fatalf("CertifyLease(1): %v", err)
+	}
+	wl1.QuasarCert = cert1
+	ok, created, err := qs.Create(ctx, pgKey, wl1)
+	if err != nil || !ok {
+		t.Fatalf("qs.Create: ok=%v err=%v", ok, err)
+	}
+
+	tracker := NewEpochConnectionTracker()
+	prov := NewDynamicProvider(tracker, func() time.Time { return now })
+	// Both pg-rw (:5435) and pg-zap (:9655) share the single /hanzo/ha/pg/writer lease!
+	if err := prov.RegisterPinnedWriter(PinnedWriterSpec{
+		Name:       "pg-rw",
+		Protocol:   ProtocolTCP,
+		EntryPoint: "pg-rw",
+		Store:      qs,
+		LeaseKey:   pgKey,
+		Authority:  sqlVerifier,
+		Probe:      func(string) bool { return true },
+	}); err != nil {
+		t.Fatalf("RegisterPinnedWriter(pg-rw): %v", err)
+	}
+	if err := prov.RegisterPinnedWriter(PinnedWriterSpec{
+		Name:       "pg-zap",
+		Protocol:   ProtocolTCP,
+		EntryPoint: "pg-zap",
+		Store:      qs,
+		LeaseKey:   pgKey,
+		TargetPort: 9652,
+		Authority:  sqlVerifier,
+		Probe:      func(string) bool { return true },
+	}); err != nil {
+		t.Fatalf("RegisterPinnedWriter(pg-zap): %v", err)
+	}
+
+	snap := prov.Reconcile(ctx)
+	rw := snap.Routes["pg-rw"]
+	zap := snap.Routes["pg-zap"]
+	if rw.FencedClosed || len(rw.Backends) != 1 || rw.Backends[0].Address != "10.0.0.11:5432" {
+		t.Fatalf("unexpected pg-rw route: %+v", rw)
+	}
+	if zap.FencedClosed || len(zap.Backends) != 1 || zap.Backends[0].Address != "10.0.0.11:9652" {
+		t.Fatalf("unexpected pg-zap route (expected port rewrite to 9652): %+v", zap)
+	}
+	if !rw.ExpiresAt.Equal(wl1.ExpiresAt) {
+		t.Fatalf("expected ExpiresAt %v, got %v", wl1.ExpiresAt, rw.ExpiresAt)
+	}
+
+	// Verify read-only observer did NOT mutate the store.
+	afterRead, err := qs.Get(ctx, pgKey)
+	if err != nil || afterRead.ModRev != created.ModRev {
+		t.Fatalf("read-only observer mutated store ModRev %d -> %d (err=%v)", created.ModRev, afterRead.ModRev, err)
+	}
+
+	// Register live conns, then expire the lease: BOTH routes MUST fail closed and drain!
+	connRW := &trackedConn{}
+	connZAP := &trackedConn{}
+	if err := tracker.Register("pg-rw", 1, connRW); err != nil {
+		t.Fatalf("Register pg-rw: %v", err)
+	}
+	if err := tracker.Register("pg-zap", 1, connZAP); err != nil {
+		t.Fatalf("Register pg-zap: %v", err)
+	}
+
+	now = now.Add(20 * time.Second) // past 15s TTL
+	expiredSnap := prov.Reconcile(ctx)
+	if !expiredSnap.Routes["pg-rw"].FencedClosed || len(expiredSnap.Routes["pg-rw"].Backends) != 0 {
+		t.Fatalf("pg-rw MUST fail closed on expired lease, got %+v", expiredSnap.Routes["pg-rw"])
+	}
+	if !expiredSnap.Routes["pg-zap"].FencedClosed || len(expiredSnap.Routes["pg-zap"].Backends) != 0 {
+		t.Fatalf("pg-zap MUST fail closed on expired lease, got %+v", expiredSnap.Routes["pg-zap"])
+	}
+	if !connRW.closed.Load() || !connZAP.closed.Load() {
+		t.Fatal("active connections MUST be drained when lease expires")
+	}
+
+	// BUG-HA-3 regression: valid cert for a DIFFERENT lease (substitution) MUST fail closed.
+	wl2BadCert := lease.WriterLease{
+		Key:        pgKey,
+		Node:       "pg-2",
+		Addr:       "10.0.0.12:5432",
+		Epoch:      2,
+		TTLSec:     15,
+		UpdatedAt:  now,
+		ExpiresAt:  now.Add(15 * time.Second),
+		QuasarCert: cert1, // valid ML-DSA-65 cert, but bound to pg-1 epoch 1!
+	}
+	ok, rec2, err := qs.CompareAndSwap(ctx, pgKey, created.ModRev, wl2BadCert)
+	if err != nil || !ok {
+		t.Fatalf("CAS wl2BadCert: ok=%v err=%v", ok, err)
+	}
+	badCertSnap := prov.Reconcile(ctx)
+	if !badCertSnap.Routes["pg-rw"].FencedClosed || len(badCertSnap.Routes["pg-rw"].Backends) != 0 {
+		t.Fatalf("substituted cert MUST fail closed, got %+v", badCertSnap.Routes["pg-rw"])
+	}
+
+	// BUG-HA-3 regression: QCTypeChainCheckpoint cert MUST be rejected.
+	ckptCert, err := sqlSigner.CertifyCheckpoint(ctx, wl2BadCert.ToHaLease())
+	if err != nil {
+		t.Fatalf("CertifyCheckpoint: %v", err)
+	}
+	wl2Ckpt := wl2BadCert
+	wl2Ckpt.QuasarCert = ckptCert
+	ok, _, err = qs.CompareAndSwap(ctx, pgKey, rec2.ModRev, wl2Ckpt)
+	if err != nil || !ok {
+		t.Fatalf("CAS wl2Ckpt: ok=%v err=%v", ok, err)
+	}
+	ckptSnap := prov.Reconcile(ctx)
+	if !ckptSnap.Routes["pg-rw"].FencedClosed || len(ckptSnap.Routes["pg-rw"].Backends) != 0 {
+		t.Fatalf("checkpoint cert MUST fail closed for writer route, got %+v", ckptSnap.Routes["pg-rw"])
+	}
+}
+
+func TestDynamicProvider_ElectorExpiredYieldFailsClosed(t *testing.T) {
+	ctx := context.Background()
+	store := lease.NewMemoryStore("single")
+	now := time.Date(2026, 12, 10, 7, 0, 0, 0, time.UTC)
+
+	self := ha.Member{ID: "ingress-node", Addr: "10.0.0.99:5435"}
+	pg1 := ha.Member{ID: "pg-1", Addr: "10.0.0.11:5432"}
+	// Seed an already-active lease held by pg-1.
+	_, _, err := store.Create(ctx, "/hanzo/ha/pg/writer", lease.WriterLease{
+		Key:       "/hanzo/ha/pg/writer",
+		Node:      pg1.ID,
+		Addr:      pg1.Addr,
+		Epoch:     1,
+		TTLSec:    15,
+		UpdatedAt: now,
+		ExpiresAt: now.Add(15 * time.Second),
+	})
+	if err != nil {
+		t.Fatalf("store.Create: %v", err)
+	}
+
+	// Elector whose self is unhealthy (returns err==nil with Source="self-unhealthy-cannot-takeover" on expiry).
+	el, err := lease.NewElector(lease.ElectorConfig{
+		Store:       store,
+		Key:         "/hanzo/ha/pg/writer",
+		Self:        self,
+		Peers:       []ha.Member{pg1, self},
+		LeaseTTL:    15 * time.Second,
+		ProbeHealth: func(_ context.Context, m ha.Member) bool { return m.ID != self.ID },
+		Now:         func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewElector: %v", err)
+	}
+
+	tracker := NewEpochConnectionTracker()
+	prov := NewDynamicProvider(tracker, func() time.Time { return now })
+	if err := prov.RegisterPinnedWriter(PinnedWriterSpec{
+		Name:       "pg-rw",
+		Protocol:   ProtocolTCP,
+		EntryPoint: "pg-rw",
+		Elector:    el,
+		Probe:      func(string) bool { return true },
+	}); err != nil {
+		t.Fatalf("RegisterPinnedWriter: %v", err)
+	}
+
+	// Unexpired -> open.
+	s1 := prov.Reconcile(ctx)
+	if s1.Routes["pg-rw"].FencedClosed || len(s1.Routes["pg-rw"].Backends) != 1 {
+		t.Fatalf("expected open route before expiry, got %+v", s1.Routes["pg-rw"])
+	}
+	conn := &trackedConn{}
+	if err := tracker.Register("pg-rw", 1, conn); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+
+	// Expire lease -> Elector returns err==nil with expired lease; DynamicProvider MUST fail closed!
+	now = now.Add(20 * time.Second)
+	s2 := prov.Reconcile(ctx)
+	if !s2.Routes["pg-rw"].FencedClosed || len(s2.Routes["pg-rw"].Backends) != 0 {
+		t.Fatalf("BUG-HA-2: expired elector yield MUST fail closed, got %+v", s2.Routes["pg-rw"])
+	}
+	if !conn.closed.Load() || !tracker.IsFenced("pg-rw") {
+		t.Fatal("BUG-HA-2: active connection MUST be drained and route fenced closed on expiry")
+	}
+}
+

@@ -101,6 +101,9 @@ var (
 	ErrCertInvalid = errors.New("quasarha: lease certificate verification failed")
 	// ErrInvalidAuthorityConfig indicates a misconfigured Quasar Authority.
 	ErrInvalidAuthorityConfig = errors.New("quasarha: invalid authority configuration")
+	// ErrVerifyOnlyAuthority indicates CertifyLease/CertifyCheckpoint was called
+	// on a verify-only Authority created via NewVerifier (no private signing keys).
+	ErrVerifyOnlyAuthority = errors.New("quasarha: verify-only authority cannot sign certificates")
 )
 
 // VoterSigner represents one independent consensus voter capable of producing
@@ -114,6 +117,35 @@ type VoterSigner interface {
 	KeyVersion() uint32
 	Scheme() quasar.QuorumSchemeID
 	Sign(ctx context.Context, message, fipsCtx []byte) ([]byte, error)
+}
+
+// PublicVoter describes the public-key-only consensus identity of one Quasar
+// voter. Used by verify-only consumers (such as Hanzo Ingress) that must verify
+// FIPS 204 ML-DSA-65 WeightedQuorumCerts without holding private signing keys.
+type PublicVoter struct {
+	NodeID      string
+	FaultDomain string
+	ValidatorID [32]byte // optional; derived from NodeID via DeriveValidatorID when zero
+	PublicKey   []byte
+	Weight      uint64                // defaults to 1 when 0
+	KeyVersion  uint32                // defaults to 1 when 0
+	Scheme      quasar.QuorumSchemeID // defaults to QuorumSchemeMLDSA65 when 0
+}
+
+// PublicVoterFromSigner projects a VoterSigner onto its public-key-only identity.
+func PublicVoterFromSigner(v VoterSigner) PublicVoter {
+	if v == nil {
+		return PublicVoter{}
+	}
+	return PublicVoter{
+		NodeID:      v.NodeID(),
+		FaultDomain: v.FaultDomain(),
+		ValidatorID: v.ValidatorID(),
+		PublicKey:   v.PublicKey(),
+		Weight:      v.Weight(),
+		KeyVersion:  v.KeyVersion(),
+		Scheme:      v.Scheme(),
+	}
 }
 
 // LocalVoter is an in-process FIPS 204 ML-DSA-65 voter used for local Quasar
@@ -313,6 +345,176 @@ func NewAuthority(cfg AuthorityConfig) (*Authority, error) {
 	}, nil
 }
 
+// VerifierOption customizes a verify-only Authority created by NewVerifier.
+type VerifierOption func(*verifierOptions)
+
+type verifierOptions struct {
+	profile     topology.QuorumProfile
+	hasProfile  bool
+	networkID   uint32
+	setEpoch    uint64
+	fipsContext []byte
+}
+
+// WithProfile sets an explicit CFT or BFT QuorumProfile on a verify-only Authority.
+func WithProfile(profile topology.QuorumProfile) VerifierOption {
+	return func(o *verifierOptions) {
+		o.profile = profile
+		o.hasProfile = true
+	}
+}
+
+// WithNetworkID overrides the default Quasar network ID on a verify-only Authority.
+func WithNetworkID(networkID uint32) VerifierOption {
+	return func(o *verifierOptions) { o.networkID = networkID }
+}
+
+// WithSetEpoch pins the expected validator-set epoch on a verify-only Authority.
+func WithSetEpoch(setEpoch uint64) VerifierOption {
+	return func(o *verifierOptions) { o.setEpoch = setEpoch }
+}
+
+// WithFIPSContext overrides the FIPS 204 ML-DSA signing context on a verify-only Authority.
+func WithFIPSContext(fipsCtx []byte) VerifierOption {
+	return func(o *verifierOptions) { o.fipsContext = append([]byte(nil), fipsCtx...) }
+}
+
+func defaultProfileForVoterCount(n int) (topology.QuorumProfile, error) {
+	switch n {
+	case 3:
+		return topology.ProfileCFT3, nil
+	case 4:
+		return topology.ProfileBFT4, nil
+	case 5:
+		return topology.ProfileBFT5, nil
+	case 7:
+		return topology.ProfileBFT7HIP0125, nil
+	default:
+		return topology.QuorumProfile{}, fmt.Errorf("%w: cannot infer quorum profile for %d voters; pass WithProfile", ErrInvalidAuthorityConfig, n)
+	}
+}
+
+// NewVerifier constructs a verify-only Quasar Authority using only committed
+// public voter keys (no private signing material). Consumers such as Hanzo
+// Ingress use NewVerifier to verify ML-DSA-65 WeightedQuorumCerts without
+// holding consensus signing keys. Calling CertifyLease/CertifyCheckpoint on
+// the returned Authority fails closed with ErrVerifyOnlyAuthority.
+func NewVerifier(voters []PublicVoter, domain Domain, opts ...VerifierOption) (*Authority, error) {
+	if domain == "" {
+		return nil, fmt.Errorf("%w: domain is required", ErrInvalidAuthorityConfig)
+	}
+	if len(voters) == 0 {
+		return nil, fmt.Errorf("%w: at least 3 public voters are required", ErrInvalidAuthorityConfig)
+	}
+
+	var vo verifierOptions
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&vo)
+		}
+	}
+	profile := vo.profile
+	if !vo.hasProfile {
+		var err error
+		profile, err = defaultProfileForVoterCount(len(voters))
+		if err != nil {
+			return nil, err
+		}
+	}
+	if err := profile.Validate(); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidAuthorityConfig, err)
+	}
+	if len(voters) != profile.Voters {
+		return nil, fmt.Errorf("%w: profile %q requires %d voters, got %d",
+			ErrInvalidAuthorityConfig, profile.Name, profile.Voters, len(voters))
+	}
+
+	voterDomains := make(map[string]string, len(voters))
+	leaves := make([]quasar.WeightedValidatorLeaf, len(voters))
+	for i, v := range voters {
+		if v.NodeID == "" || v.FaultDomain == "" {
+			return nil, fmt.Errorf("%w: voter %d requires nodeID and faultDomain", ErrInvalidAuthorityConfig, i)
+		}
+		if len(v.PublicKey) == 0 {
+			return nil, fmt.Errorf("%w: voter %q requires non-empty public key", ErrInvalidAuthorityConfig, v.NodeID)
+		}
+		vid := v.ValidatorID
+		if vid == ([32]byte{}) {
+			vid = DeriveValidatorID(v.NodeID)
+		}
+		weight := v.Weight
+		if weight == 0 {
+			weight = 1
+		}
+		keyVer := v.KeyVersion
+		if keyVer == 0 {
+			keyVer = 1
+		}
+		scheme := v.Scheme
+		if scheme == 0 {
+			scheme = quasar.QuorumSchemeMLDSA65
+		}
+		voterDomains[v.NodeID] = v.FaultDomain
+		leaves[i] = quasar.WeightedValidatorLeaf{
+			ValidatorID:    vid,
+			PublicKey:      append([]byte(nil), v.PublicKey...),
+			VotingWeight:   weight,
+			ParameterSetID: uint8(scheme),
+			KeyVersion:     keyVer,
+		}
+	}
+	if err := topology.ValidatePlacement(profile, voterDomains); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidAuthorityConfig, err)
+	}
+
+	setEpoch := vo.setEpoch
+	if setEpoch == 0 {
+		setEpoch = 1
+	}
+	wset, err := quasar.BuildWeightedValidatorSet(setEpoch, leaves)
+	if err != nil {
+		return nil, fmt.Errorf("%w: build weighted validator set: %v", ErrInvalidAuthorityConfig, err)
+	}
+
+	sorted := wset.Leaves()
+	leafIndices := make(map[[32]byte]int, len(sorted))
+	weights := make([]uint64, len(sorted))
+	for i, leaf := range sorted {
+		leafIndices[leaf.ValidatorID] = i
+		weights[i] = leaf.VotingWeight
+	}
+	for i := 1; i < len(weights); i++ {
+		for j := i; j > 0 && weights[j] < weights[j-1]; j-- {
+			weights[j], weights[j-1] = weights[j-1], weights[j]
+		}
+	}
+	var minThreshold uint64
+	for i := 0; i < profile.Quorum; i++ {
+		minThreshold += weights[i]
+	}
+
+	netID := vo.networkID
+	if netID == 0 {
+		netID = DefaultNetworkID
+	}
+	fipsCtx := vo.fipsContext
+	if len(fipsCtx) == 0 {
+		fipsCtx = []byte(DefaultFIPSContext)
+	}
+
+	return &Authority{
+		domain:       domain,
+		profile:      profile,
+		networkID:    netID,
+		setEpoch:     setEpoch,
+		fipsCtx:      append([]byte(nil), fipsCtx...),
+		minThreshold: minThreshold,
+		validatorSet: wset,
+		voters:       nil, // verify-only: holds no signing keys
+		leafIndices:  leafIndices,
+	}, nil
+}
+
 // Domain returns the Authority's isolated domain.
 func (a *Authority) Domain() Domain { return a.domain }
 
@@ -397,6 +599,9 @@ func (a *Authority) CertifyCheckpoint(ctx context.Context, lease ha.Lease) (*Lea
 }
 
 func (a *Authority) certify(ctx context.Context, lease ha.Lease, qcType uint8) (*LeaseCertificate, error) {
+	if len(a.voters) == 0 {
+		return nil, ErrVerifyOnlyAuthority
+	}
 	if lease.Key == "" || lease.Owner.ID == "" || lease.Round == 0 {
 		return nil, fmt.Errorf("%w: invalid lease %+v", ha.ErrInvalidLease, lease)
 	}
@@ -542,6 +747,22 @@ func (a *Authority) VerifyLeaseCert(lc *LeaseCertificate) error {
 	env := a.baseEnvelope(lc.Cert.Height, lc.Cert.Round, lc.Cert.QCType, wantHash)
 	if err := lc.Cert.Verify(env, a.verifierConfig()); err != nil {
 		return fmt.Errorf("%w: %v", ErrCertInvalid, err)
+	}
+	return nil
+}
+
+// VerifyBoundLeaseGrant performs VerifyLeaseCert AND additionally enforces that:
+//   - lc.Lease matches expected exactly (preventing cert substitution across keys/owners/epochs/addrs);
+//   - lc.Cert.QCType == QCTypeLeaseGrant (rejecting QCTypeChainCheckpoint substitution).
+func (a *Authority) VerifyBoundLeaseGrant(lc *LeaseCertificate, expected ha.Lease) error {
+	if err := a.VerifyLeaseCert(lc); err != nil {
+		return err
+	}
+	if lc.Lease != expected {
+		return fmt.Errorf("%w: certificate lease %+v does not match expected %+v", ErrCertInvalid, lc.Lease, expected)
+	}
+	if lc.Cert.QCType != QCTypeLeaseGrant {
+		return fmt.Errorf("%w: expected QCTypeLeaseGrant (%d), got %d", ErrCertInvalid, QCTypeLeaseGrant, lc.Cert.QCType)
 	}
 	return nil
 }
