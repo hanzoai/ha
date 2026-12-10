@@ -412,3 +412,72 @@ func TestChainCoordinatorBFTPlacementAndHIP0125QuasarCheckpoints(t *testing.T) {
 		t.Fatalf("expected ErrQuorumNotReached at 4/7, got %v", err)
 	}
 }
+
+func TestSQLMutationRejectsStaleLeaseAfterRestartAndUnavailableStore(t *testing.T) {
+	ctx := context.Background()
+	store := lease.NewMemoryStore("test")
+	_, auth := buildTestAuthority(t, quasarha.DomainDataSQL, topology.ProfileCFT3)
+	now := time.Date(2026, 12, 9, 20, 0, 0, 0, time.UTC)
+	const key = "/hanzo/ha/sql/writer"
+	current := lease.WriterLease{Key: key, Node: "evo", Addr: "evo:5432", Epoch: 2, ExpiresAt: now.Add(time.Minute)}
+	var err error
+	current.QuasarCert, err = auth.CertifyLease(ctx, current.ToHaLease())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, _, err := store.Create(ctx, key, current); err != nil || !ok {
+		t.Fatalf("seed lease: %t %v", ok, err)
+	}
+	coord, err := NewSQLCoordinator(SQLCoordinatorConfig{ServiceKey: key, Store: store, Authority: auth, Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := coord.CheckMutation(current); err != nil {
+		t.Fatalf("current lease rejected: %v", err)
+	}
+	stale := current
+	stale.Epoch = 1
+	if !errors.Is(coord.CheckMutation(stale), ha.ErrStaleRound) {
+		t.Fatal("stale epoch admitted")
+	}
+	future := current
+	future.Epoch = 3
+	if coord.CheckMutation(future) == nil {
+		t.Fatal("uncommitted future epoch admitted")
+	}
+	other := current
+	other.Node = "dgx"
+	if coord.CheckMutation(other) == nil {
+		t.Fatal("other owner admitted")
+	}
+	wrongCert := current
+	wrongCert.QuasarCert, err = auth.CertifyLease(ctx, ha.Lease{Key: "another-service", Owner: ha.Member{ID: current.Node, Addr: current.Addr}, Round: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !errors.Is(coord.CheckMutation(wrongCert), quasarha.ErrCertInvalid) {
+		t.Fatal("unrelated certificate admitted")
+	}
+	checkpoint := current
+	checkpoint.QuasarCert, err = auth.CertifyCheckpoint(ctx, current.ToHaLease())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if coord.CheckMutation(checkpoint) == nil {
+		t.Fatal("checkpoint used as lease grant")
+	}
+	extended := current
+	extended.ExpiresAt = now.Add(2*time.Minute)
+	if coord.CheckMutation(extended) == nil {
+		t.Fatal("caller extended authoritative expiry")
+	}
+	store.SetAvailable(false)
+	if coord.CheckMutation(current) == nil {
+		t.Fatal("mutation admitted during store outage")
+	}
+	store.SetAvailable(true)
+	now = current.ExpiresAt
+	if coord.CheckMutation(current) == nil {
+		t.Fatal("expired lease admitted")
+	}
+}
