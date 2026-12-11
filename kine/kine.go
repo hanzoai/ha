@@ -122,20 +122,57 @@ func (s *Store) resetClient() {
 	}
 }
 
+// rotateAndReset closes the current client and rotates the leading endpoint to
+// the back of the list so the next dial prefers a healthy quorum peer rather
+// than repeatedly timing out against a stalled local kine endpoint.
+func (s *Store) rotateAndReset() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.client != nil {
+		_ = s.client.Close()
+		s.client = nil
+	}
+	if len(s.endpoints) > 1 {
+		s.endpoints = append(s.endpoints[1:], s.endpoints[0])
+	}
+}
+
 // Close shuts down the underlying etcd v3 / kine gRPC connection.
 func (s *Store) Close() { s.resetClient() }
 
-// Get reads the current lease record for key from hanzoai/kine.
+// Get reads the current lease record for key from hanzoai/kine. When multiple
+// quorum endpoints are configured and the leading endpoint fails or times out,
+// Get rotates to the next endpoint and retries within the same call.
 func (s *Store) Get(ctx context.Context, key string) (lease.Record, error) {
-	cli, err := s.getClient()
-	if err != nil {
-		return lease.Record{}, err
+	s.mu.Lock()
+	attempts := len(s.endpoints)
+	s.mu.Unlock()
+	if attempts < 1 {
+		attempts = 1
 	}
-	rctx, cancel := context.WithTimeout(ctx, s.rpcTimeout)
-	defer cancel()
-	resp, err := cli.Get(rctx, key)
+	var (
+		resp *clientv3.GetResponse
+		err  error
+	)
+	for i := 0; i < attempts; i++ {
+		if ctx.Err() != nil {
+			return lease.Record{}, ctx.Err()
+		}
+		cli, cerr := s.getClient()
+		if cerr != nil {
+			err = cerr
+			s.rotateAndReset()
+			continue
+		}
+		rctx, cancel := context.WithTimeout(ctx, s.rpcTimeout)
+		resp, err = cli.Get(rctx, key)
+		cancel()
+		if err == nil {
+			break
+		}
+		s.rotateAndReset()
+	}
 	if err != nil {
-		s.resetClient()
 		return lease.Record{}, err
 	}
 	if len(resp.Kvs) == 0 {
