@@ -241,13 +241,14 @@ func (t *EpochConnectionTracker) AdvanceEpoch(routeName string, newEpoch uint64)
 // DynamicProvider reconciles Quasar-fenced writer leases and healthy pools into
 // atomic RoutingSnapshots for hanzo-ingress (replacing hanzo-ha-proxy).
 type DynamicProvider struct {
-	mu       sync.RWMutex
-	writers  map[string]PinnedWriterSpec
-	pools    map[string]PoolSpec
-	tracker  *EpochConnectionTracker
-	fences   *ha.EpochFence
-	now      func() time.Time
-	revision uint64
+	mu        sync.RWMutex
+	writers   map[string]PinnedWriterSpec
+	pools     map[string]PoolSpec
+	lastLease map[string]lease.WriterLease
+	tracker   *EpochConnectionTracker
+	fences    *ha.EpochFence
+	now       func() time.Time
+	revision  uint64
 }
 
 // NewDynamicProvider creates a DynamicProvider for hanzo-ingress integration.
@@ -259,11 +260,12 @@ func NewDynamicProvider(tracker *EpochConnectionTracker, now func() time.Time) *
 		now = time.Now
 	}
 	return &DynamicProvider{
-		writers: make(map[string]PinnedWriterSpec),
-		pools:   make(map[string]PoolSpec),
-		tracker: tracker,
-		fences:  ha.NewEpochFence(),
-		now:     now,
+		writers:   make(map[string]PinnedWriterSpec),
+		pools:     make(map[string]PoolSpec),
+		lastLease: make(map[string]lease.WriterLease),
+		tracker:   tracker,
+		fences:    ha.NewEpochFence(),
+		now:       now,
 	}
 }
 
@@ -357,6 +359,9 @@ func (p *DynamicProvider) Reconcile(ctx context.Context) Snapshot {
 			LeaseKey:   leaseKey,
 		}
 		failClosed := func(msg string) {
+			p.mu.Lock()
+			delete(p.lastLease, w.Name)
+			p.mu.Unlock()
 			r.FencedClosed = true
 			r.Error = msg
 			p.tracker.Fence(w.Name)
@@ -368,16 +373,30 @@ func (p *DynamicProvider) Reconcile(ctx context.Context) Snapshot {
 			// Read-only observer path: NEVER mutates or claims a writer lease.
 			rec, err := w.Store.Get(ctx, leaseKey)
 			if err != nil {
-				failClosed(fmt.Sprintf("lease store read failed: %v", err))
-				continue
-			}
-			if !rec.Exists {
-				failClosed("no active writer lease")
-				continue
-			}
-			wl = rec.Lease
-			if wl.Key == "" {
-				wl.Key = leaseKey
+				// On a transient lease-store RPC timeout, preserve the last
+				// Quasar-verified writer lease ONLY while it remains strictly
+				// unexpired (now < ExpiresAt) and the writer probe still passes.
+				// At ExpiresAt, or on probe/cert/epoch failure, we fail closed
+				// and drain immediately below.
+				p.mu.RLock()
+				prev, hasPrev := p.lastLease[w.Name]
+				p.mu.RUnlock()
+				if hasPrev && now.Before(prev.ExpiresAt) && !errors.Is(err, lease.ErrQuorumLost) {
+					wl = prev
+					r.Error = fmt.Sprintf("lease store transient read error (holding unexpired lease until %s): %v", prev.ExpiresAt.UTC().Format(time.RFC3339), err)
+				} else {
+					failClosed(fmt.Sprintf("lease store read failed: %v", err))
+					continue
+				}
+			} else {
+				if !rec.Exists {
+					failClosed("no active writer lease")
+					continue
+				}
+				wl = rec.Lease
+				if wl.Key == "" {
+					wl.Key = leaseKey
+				}
 			}
 		} else {
 			dec, err := w.Elector.Reconcile(ctx)
@@ -430,6 +449,9 @@ func (p *DynamicProvider) Reconcile(ctx context.Context) Snapshot {
 		r.ExpiresAt = wl.ExpiresAt.UTC()
 		r.QuasarCert = wl.QuasarCert
 		if healthy {
+			p.mu.Lock()
+			p.lastLease[w.Name] = wl
+			p.mu.Unlock()
 			// Advance epoch fence on connection tracker (closes stale epoch sockets).
 			p.tracker.AdvanceEpoch(w.Name, wl.Epoch)
 			r.Backends = []Backend{{

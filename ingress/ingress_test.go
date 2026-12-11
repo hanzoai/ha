@@ -473,3 +473,147 @@ func TestDynamicProvider_ElectorExpiredYieldFailsClosed(t *testing.T) {
 	}
 }
 
+
+type flakyReadStore struct {
+	inner lease.Store
+	err   error
+}
+
+func (f *flakyReadStore) Get(ctx context.Context, key string) (lease.Record, error) {
+	if f.err != nil {
+		return lease.Record{}, f.err
+	}
+	return f.inner.Get(ctx, key)
+}
+func (f *flakyReadStore) Create(ctx context.Context, key string, wl lease.WriterLease) (bool, lease.Record, error) {
+	return f.inner.Create(ctx, key, wl)
+}
+func (f *flakyReadStore) CompareAndSwap(ctx context.Context, key string, expectedModRev int64, wl lease.WriterLease) (bool, lease.Record, error) {
+	return f.inner.CompareAndSwap(ctx, key, expectedModRev, wl)
+}
+
+func TestDynamicProvider_TransientStoreErrorHoldsUnexpiredLeaseThenFencesAtExpiry(t *testing.T) {
+	ctx := context.Background()
+	mem := lease.NewMemoryStore("s1")
+	flaky := &flakyReadStore{inner: mem}
+
+	signers := make([]quasarha.VoterSigner, 3)
+	pubVoters := make([]quasarha.PublicVoter, 3)
+	for i, name := range []string{"dgx", "evo", "van"} {
+		v, err := quasarha.GenerateVoter(name, "az-"+name, 1)
+		if err != nil {
+			t.Fatalf("GenerateVoter: %v", err)
+		}
+		signers[i] = v
+		pubVoters[i] = quasarha.PublicVoterFromSigner(v)
+	}
+	signer, err := quasarha.NewAuthority(quasarha.AuthorityConfig{
+		Domain:  quasarha.DomainDataSQL,
+		Profile: topology.ProfileCFT3,
+		Voters:  signers,
+	})
+	if err != nil {
+		t.Fatalf("NewAuthority: %v", err)
+	}
+	verifier, err := quasarha.NewVerifier(pubVoters, quasarha.DomainDataSQL)
+	if err != nil {
+		t.Fatalf("NewVerifier: %v", err)
+	}
+
+	now := time.Date(2026, 12, 11, 22, 0, 0, 0, time.UTC)
+	const pgKey = "/hanzo/ha/pg/writer"
+	wl := lease.WriterLease{
+		Key:       pgKey,
+		Node:      "dgx",
+		Addr:      "10.0.0.19:5432",
+		Epoch:     81,
+		TTLSec:    15,
+		UpdatedAt: now,
+		ExpiresAt: now.Add(15 * time.Second),
+	}
+	cert, err := signer.CertifyLease(ctx, wl.ToHaLease())
+	if err != nil {
+		t.Fatalf("CertifyLease: %v", err)
+	}
+	wl.QuasarCert = cert
+	if ok, _, err := mem.Create(ctx, pgKey, wl); err != nil || !ok {
+		t.Fatalf("Create: ok=%v err=%v", ok, err)
+	}
+
+	probeOK := true
+	tracker := NewEpochConnectionTracker()
+	prov := NewDynamicProvider(tracker, func() time.Time { return now })
+	if err := prov.RegisterPinnedWriter(PinnedWriterSpec{
+		Name:       "pg-rw",
+		Protocol:   ProtocolTCP,
+		EntryPoint: "pg-rw",
+		Store:      flaky,
+		LeaseKey:   pgKey,
+		Authority:  verifier,
+		Probe:      func(string) bool { return probeOK },
+	}); err != nil {
+		t.Fatalf("RegisterPinnedWriter: %v", err)
+	}
+
+	// 1. Initial healthy reconcile admits epoch 81 and tracks an active SQL conn.
+	snap := prov.Reconcile(ctx)
+	if snap.Routes["pg-rw"].FencedClosed || len(snap.Routes["pg-rw"].Backends) != 1 {
+		t.Fatalf("expected open route on healthy reconcile: %+v", snap.Routes["pg-rw"])
+	}
+	conn := &trackedConn{}
+	if err := tracker.Register("pg-rw", 81, conn); err != nil {
+		t.Fatalf("Register conn: %v", err)
+	}
+
+	// 2. Transient Kine RPC timeout while lease still has 10s left MUST NOT
+	// sever active SQL connections or fence closed.
+	now = now.Add(5 * time.Second)
+	flaky.err = context.DeadlineExceeded
+	snap = prov.Reconcile(ctx)
+	if snap.Routes["pg-rw"].FencedClosed || len(snap.Routes["pg-rw"].Backends) != 1 {
+		t.Fatalf("transient store timeout before ExpiresAt wrongly fenced route: %+v", snap.Routes["pg-rw"])
+	}
+	if conn.closed.Load() {
+		t.Fatalf("transient store timeout before ExpiresAt wrongly killed active SQL connection")
+	}
+
+	// 3. Advancing past ExpiresAt during store outage MUST immediately fail closed and drain!
+	now = wl.ExpiresAt
+	snap = prov.Reconcile(ctx)
+	if !snap.Routes["pg-rw"].FencedClosed || len(snap.Routes["pg-rw"].Backends) != 0 {
+		t.Fatalf("expected fail-closed at ExpiresAt during store outage: %+v", snap.Routes["pg-rw"])
+	}
+	if !conn.closed.Load() {
+		t.Fatalf("expected active SQL connection to be drained at hard ExpiresAt boundary")
+	}
+
+	// 4. Recovery succeeds, then writer probe failure during transient store error MUST fail closed immediately.
+	flaky.err = nil
+	now = wl.ExpiresAt.Add(1 * time.Second)
+	wl2 := wl
+	wl2.Epoch = 82
+	wl2.UpdatedAt = now
+	wl2.ExpiresAt = now.Add(15 * time.Second)
+	wl2.QuasarCert, err = signer.CertifyLease(ctx, wl2.ToHaLease())
+	if err != nil {
+		t.Fatalf("CertifyLease(82): %v", err)
+	}
+	rec, _ := mem.Get(ctx, pgKey)
+	if ok, _, err := mem.CompareAndSwap(ctx, pgKey, rec.ModRev, wl2); err != nil || !ok {
+		t.Fatalf("CAS(82): ok=%v err=%v", ok, err)
+	}
+	snap = prov.Reconcile(ctx)
+	if snap.Routes["pg-rw"].FencedClosed {
+		t.Fatalf("expected recovery on epoch 82: %+v", snap.Routes["pg-rw"])
+	}
+	conn2 := &trackedConn{}
+	if err := tracker.Register("pg-rw", 82, conn2); err != nil {
+		t.Fatalf("Register conn2: %v", err)
+	}
+	flaky.err = context.DeadlineExceeded
+	probeOK = false
+	snap = prov.Reconcile(ctx)
+	if !snap.Routes["pg-rw"].FencedClosed || !conn2.closed.Load() {
+		t.Fatalf("expected fail-closed and drain when writer probe fails during store error: route=%+v closed=%v", snap.Routes["pg-rw"], conn2.closed.Load())
+	}
+}

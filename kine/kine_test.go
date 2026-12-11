@@ -7,6 +7,7 @@ package kine
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"sync"
 	"testing"
@@ -179,5 +180,59 @@ func TestKineStoreCreateCASAndElectorIntegration(t *testing.T) {
 	fk.mu.Unlock()
 	if _, err := el.Reconcile(ctx); !errors.Is(err, lease.ErrQuorumLost) {
 		t.Fatalf("expected lease.ErrQuorumLost on kine outage, got %v", err)
+	}
+}
+
+type failoverKVClient struct {
+	endpoint string
+	fail     bool
+	val      []byte
+}
+
+func (f *failoverKVClient) Get(ctx context.Context, key string, opts ...clientv3.OpOption) (*clientv3.GetResponse, error) {
+	if f.fail {
+		return nil, context.DeadlineExceeded
+	}
+	return &clientv3.GetResponse{
+		Kvs: []*mvccpb.KeyValue{{
+			Key:         []byte(key),
+			Value:       f.val,
+			ModRevision: 7,
+		}},
+	}, nil
+}
+func (f *failoverKVClient) Txn(ctx context.Context) clientv3.Txn { return nil }
+func (f *failoverKVClient) Close() error                         { return nil }
+
+func TestKineStoreGetRotatesPastStalledEndpoint(t *testing.T) {
+	wl := lease.WriterLease{
+		Key:   "/hanzo/ha/pg/writer",
+		Node:  "dgx",
+		Addr:  "10.0.0.19:5432",
+		Epoch: 81,
+	}
+	raw, _ := json.Marshal(wl)
+	var dialed [][]string
+	st := NewStore(Config{
+		Endpoints: []string{"127.0.0.1:2379", "10.0.0.19:2379", "10.0.0.57:2379"},
+		Dial: func(endpoints []string, dt time.Duration) (KVClient, error) {
+			cp := append([]string(nil), endpoints...)
+			dialed = append(dialed, cp)
+			return &failoverKVClient{
+				endpoint: endpoints[0],
+				fail:     endpoints[0] == "127.0.0.1:2379",
+				val:      raw,
+			}, nil
+		},
+	})
+	rec, err := st.Get(context.Background(), "/hanzo/ha/pg/writer")
+	if err != nil {
+		t.Fatalf("expected failover to healthy peer on Get, got err: %v", err)
+	}
+	if !rec.Exists || rec.Lease.Epoch != 81 || rec.Lease.Node != "dgx" {
+		t.Fatalf("unexpected lease after failover: %+v", rec)
+	}
+	if len(dialed) != 2 || dialed[0][0] != "127.0.0.1:2379" || dialed[1][0] != "10.0.0.19:2379" {
+		t.Fatalf("expected endpoint rotation [127.0.0.1:2379 -> 10.0.0.19:2379], got %v", dialed)
 	}
 }
