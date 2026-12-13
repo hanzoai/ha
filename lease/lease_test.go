@@ -13,9 +13,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hanzoai/ha"
-	"github.com/hanzoai/ha/quasarha"
-	"github.com/hanzoai/ha/topology"
+	"hanzo.ai/ha"
+	"hanzo.ai/ha/quasarha"
+	"hanzo.ai/ha/topology"
 )
 
 func TestQuorumStoreCFT3PartitionAndFailClosed(t *testing.T) {

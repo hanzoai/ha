@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hanzoai/ha"
+	"hanzo.ai/ha"
 )
 
 func TestQuorumProfilesCFTvsBFTExplicitSeparation(t *testing.T) {

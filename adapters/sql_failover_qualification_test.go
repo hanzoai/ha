@@ -16,12 +16,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hanzoai/ha"
-	"github.com/hanzoai/ha/adapters"
-	"github.com/hanzoai/ha/ingress"
-	"github.com/hanzoai/ha/lease"
-	"github.com/hanzoai/ha/quasarha"
-	"github.com/hanzoai/ha/topology"
+	"hanzo.ai/ha"
+	"hanzo.ai/ha/adapters"
+	"hanzo.ai/ha/ingress"
+	"hanzo.ai/ha/lease"
+	"hanzo.ai/ha/quasarha"
+	"hanzo.ai/ha/topology"
 	"github.com/luxfi/consensus/protocol/quasar"
 )
 

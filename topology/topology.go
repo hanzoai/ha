@@ -22,7 +22,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/hanzoai/ha"
+	"hanzo.ai/ha"
 )
 
 // FaultModel distinguishes crash-fault vs Byzantine-fault quorum mathematics.

@@ -1,4 +1,4 @@
-module github.com/hanzoai/ha
+module hanzo.ai/ha
 
 go 1.27.1
 

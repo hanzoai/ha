@@ -23,7 +23,7 @@ import (
 
 	clientv3 "go.etcd.io/etcd/client/v3"
 
-	"github.com/hanzoai/ha/lease"
+	"hanzo.ai/ha/lease"
 )
 
 const (

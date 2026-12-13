@@ -11,8 +11,8 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/hanzoai/ha"
-	"github.com/hanzoai/ha/topology"
+	"hanzo.ai/ha"
+	"hanzo.ai/ha/topology"
 )
 
 func makeLocalVoters(t *testing.T, n int) ([]*LocalVoter, []VoterSigner) {

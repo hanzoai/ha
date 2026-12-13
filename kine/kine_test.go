@@ -17,8 +17,8 @@ import (
 	mvccpb "go.etcd.io/etcd/api/v3/mvccpb"
 	clientv3 "go.etcd.io/etcd/client/v3"
 
-	"github.com/hanzoai/ha"
-	"github.com/hanzoai/ha/lease"
+	"hanzo.ai/ha"
+	"hanzo.ai/ha/lease"
 )
 
 // fakeKineClient simulates hanzoai/kine's etcd v3 KV.Txn ModRevision CAS semantics in-memory.
