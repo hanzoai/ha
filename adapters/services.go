@@ -11,9 +11,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/hanzoai/ha"
-	"github.com/hanzoai/ha/lease"
-	"github.com/hanzoai/ha/quasarha"
+	"hanzo.ai/ha"
+	"hanzo.ai/ha/lease"
+	"hanzo.ai/ha/quasarha"
 )
 
 // ============================================================================

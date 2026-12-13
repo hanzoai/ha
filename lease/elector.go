@@ -11,8 +11,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/hanzoai/ha"
-	"github.com/hanzoai/ha/quasarha"
+	"hanzo.ai/ha"
+	"hanzo.ai/ha/quasarha"
 )
 
 const (

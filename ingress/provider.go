@@ -16,9 +16,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/hanzoai/ha"
-	"github.com/hanzoai/ha/lease"
-	"github.com/hanzoai/ha/quasarha"
+	"hanzo.ai/ha"
+	"hanzo.ai/ha/lease"
+	"hanzo.ai/ha/quasarha"
 )
 
 // Protocol identifies whether a dynamic route is L4 TCP or L7 HTTP/HTTPS.

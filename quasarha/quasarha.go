@@ -30,8 +30,8 @@ import (
 	"github.com/luxfi/consensus/protocol/quasar"
 	"github.com/luxfi/crypto/mldsa"
 
-	"github.com/hanzoai/ha"
-	"github.com/hanzoai/ha/topology"
+	"hanzo.ai/ha"
+	"hanzo.ai/ha/topology"
 )
 
 // Domain isolates Quasar certificates across Hanzo infrastructure planes so a
