@@ -345,6 +345,23 @@ func (p *DynamicProvider) Reconcile(ctx context.Context) Snapshot {
 
 	now := p.now().UTC()
 	routes := make(map[string]Route, len(writers)+len(pools))
+	type cachedLeaseRead struct {
+		store lease.Store
+		key   string
+		rec   lease.Record
+		err   error
+	}
+	var readCache []cachedLeaseRead
+	getLease := func(store lease.Store, key string) (lease.Record, error) {
+		for _, c := range readCache {
+			if c.store == store && c.key == key {
+				return c.rec, c.err
+			}
+		}
+		rec, err := store.Get(ctx, key)
+		readCache = append(readCache, cachedLeaseRead{store: store, key: key, rec: rec, err: err})
+		return rec, err
+	}
 
 	for _, w := range writers {
 		leaseKey := strings.TrimSpace(w.LeaseKey)
@@ -371,7 +388,7 @@ func (p *DynamicProvider) Reconcile(ctx context.Context) Snapshot {
 		var wl lease.WriterLease
 		if w.Store != nil {
 			// Read-only observer path: NEVER mutates or claims a writer lease.
-			rec, err := w.Store.Get(ctx, leaseKey)
+			rec, err := getLease(w.Store, leaseKey)
 			if err != nil {
 				// On a transient lease-store RPC timeout, preserve the last
 				// Quasar-verified writer lease ONLY while it remains strictly

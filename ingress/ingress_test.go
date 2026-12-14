@@ -477,9 +477,11 @@ func TestDynamicProvider_ElectorExpiredYieldFailsClosed(t *testing.T) {
 type flakyReadStore struct {
 	inner lease.Store
 	err   error
+	reads atomic.Int64
 }
 
 func (f *flakyReadStore) Get(ctx context.Context, key string) (lease.Record, error) {
+	f.reads.Add(1)
 	if f.err != nil {
 		return lease.Record{}, f.err
 	}
@@ -615,5 +617,89 @@ func TestDynamicProvider_TransientStoreErrorHoldsUnexpiredLeaseThenFencesAtExpir
 	snap = prov.Reconcile(ctx)
 	if !snap.Routes["pg-rw"].FencedClosed || !conn2.closed.Load() {
 		t.Fatalf("expected fail-closed and drain when writer probe fails during store error: route=%+v closed=%v", snap.Routes["pg-rw"], conn2.closed.Load())
+	}
+}
+
+func TestDynamicProvider_CoalescesSharedStoreReadsPerReconcile(t *testing.T) {
+	ctx := context.Background()
+	mem := lease.NewMemoryStore("s1")
+	counted := &flakyReadStore{inner: mem}
+
+	signers := make([]quasarha.VoterSigner, 3)
+	pubVoters := make([]quasarha.PublicVoter, 3)
+	for i, name := range []string{"dgx", "evo", "van"} {
+		v, err := quasarha.GenerateVoter(name, "az-"+name, 1)
+		if err != nil {
+			t.Fatalf("GenerateVoter: %v", err)
+		}
+		signers[i] = v
+		pubVoters[i] = quasarha.PublicVoterFromSigner(v)
+	}
+	signer, err := quasarha.NewAuthority(quasarha.AuthorityConfig{
+		Domain:  quasarha.DomainDataSQL,
+		Profile: topology.ProfileCFT3,
+		Voters:  signers,
+	})
+	if err != nil {
+		t.Fatalf("NewAuthority: %v", err)
+	}
+	verifier, err := quasarha.NewVerifier(pubVoters, quasarha.DomainDataSQL)
+	if err != nil {
+		t.Fatalf("NewVerifier: %v", err)
+	}
+
+	now := time.Date(2026, 12, 11, 22, 0, 0, 0, time.UTC)
+	const pgKey = "/hanzo/ha/pg/writer"
+	wl := lease.WriterLease{
+		Key:       pgKey,
+		Node:      "dgx",
+		Addr:      "10.0.0.19:5432",
+		Epoch:     81,
+		TTLSec:    15,
+		UpdatedAt: now,
+		ExpiresAt: now.Add(15 * time.Second),
+	}
+	cert, err := signer.CertifyLease(ctx, wl.ToHaLease())
+	if err != nil {
+		t.Fatalf("CertifyLease: %v", err)
+	}
+	wl.QuasarCert = cert
+	if ok, _, err := mem.Create(ctx, pgKey, wl); err != nil || !ok {
+		t.Fatalf("Create: ok=%v err=%v", ok, err)
+	}
+
+	prov := NewDynamicProvider(NewEpochConnectionTracker(), func() time.Time { return now })
+	for _, spec := range []PinnedWriterSpec{
+		{
+			Name:       "pg-rw",
+			Protocol:   ProtocolTCP,
+			EntryPoint: "pg-rw",
+			Store:      counted,
+			LeaseKey:   pgKey,
+			Authority:  verifier,
+			Probe:      func(string) bool { return true },
+		},
+		{
+			Name:       "pg-zap",
+			Protocol:   ProtocolTCP,
+			EntryPoint: "pg-zap",
+			Store:      counted,
+			LeaseKey:   pgKey,
+			TargetPort: 9651,
+			Authority:  verifier,
+			Probe:      func(string) bool { return true },
+		},
+	} {
+		if err := prov.RegisterPinnedWriter(spec); err != nil {
+			t.Fatalf("RegisterPinnedWriter(%s): %v", spec.Name, err)
+		}
+	}
+
+	snap := prov.Reconcile(ctx)
+	if snap.Routes["pg-rw"].FencedClosed || snap.Routes["pg-zap"].FencedClosed {
+		t.Fatalf("expected both pg-rw and pg-zap open: %+v", snap.Routes)
+	}
+	if got := counted.reads.Load(); got != 1 {
+		t.Fatalf("expected Reconcile to coalesce shared (Store, LeaseKey) reads to 1, got %d", got)
 	}
 }
