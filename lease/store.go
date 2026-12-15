@@ -208,6 +208,7 @@ type Peer interface {
 type QuorumStore struct {
 	profile topology.QuorumProfile
 	peers   []Peer
+	writeMu sync.Mutex
 }
 
 // NewQuorumStore constructs a QuorumStore enforcing profile's exact voter count
@@ -281,6 +282,9 @@ func (q *QuorumStore) Get(ctx context.Context, key string) (Record, error) {
 
 // Create commits an initial lease across at least Profile.Quorum peers.
 func (q *QuorumStore) Create(ctx context.Context, key string, next WriterLease) (bool, Record, error) {
+	q.writeMu.Lock()
+	defer q.writeMu.Unlock()
+
 	type res struct {
 		ok  bool
 		rec Record
@@ -328,6 +332,9 @@ func (q *QuorumStore) Create(ctx context.Context, key string, next WriterLease) 
 
 // CompareAndSwap commits a CAS lease update across at least Profile.Quorum peers.
 func (q *QuorumStore) CompareAndSwap(ctx context.Context, key string, expectedModRev int64, next WriterLease) (bool, Record, error) {
+	q.writeMu.Lock()
+	defer q.writeMu.Unlock()
+
 	type res struct {
 		ok  bool
 		rec Record

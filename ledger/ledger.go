@@ -671,13 +671,14 @@ func (l *Ledger) advanceHeadOrVerify(ctx context.Context, headRec lease.Record, 
 	} else {
 		ok, _, err = l.store.CompareAndSwap(ctx, l.HeadKey(), headRec.ModRev, headWL)
 	}
-	if err != nil {
+	if err != nil && !errors.Is(err, lease.ErrStaleEpoch) {
 		return err
 	}
 	if ok {
 		return nil
 	}
-	// If CAS lost, check whether another writer already moved head >= nextHead.Height.
+	// If CAS lost (including ErrStaleEpoch when another writer already moved
+	// head past nextHead.Height), verify whether head >= nextHead.Height.
 	for i := 0; i < 4; i++ {
 		curHead, curRec, rerr := l.readHeadRecord(ctx)
 		if rerr != nil {
@@ -687,7 +688,7 @@ func (l *Ledger) advanceHeadOrVerify(ctx context.Context, headRec lease.Record, 
 			return nil
 		}
 		ok, _, err = l.store.CompareAndSwap(ctx, l.HeadKey(), curRec.ModRev, headWL)
-		if err != nil {
+		if err != nil && !errors.Is(err, lease.ErrStaleEpoch) {
 			return err
 		}
 		if ok {
