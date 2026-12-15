@@ -232,7 +232,14 @@ func TestKineStoreGetRotatesPastStalledEndpoint(t *testing.T) {
 	if !rec.Exists || rec.Lease.Epoch != 81 || rec.Lease.Node != "dgx" {
 		t.Fatalf("unexpected lease after failover: %+v", rec)
 	}
-	if len(dialed) != 2 || dialed[0][0] != "127.0.0.1:2379" || dialed[1][0] != "10.0.0.19:2379" {
-		t.Fatalf("expected endpoint rotation [127.0.0.1:2379 -> 10.0.0.19:2379], got %v", dialed)
+	if len(dialed) != 2 || len(dialed[0]) != 1 || len(dialed[1]) != 1 || dialed[0][0] != "127.0.0.1:2379" || dialed[1][0] != "10.0.0.19:2379" {
+		t.Fatalf("expected single-endpoint rotation [127.0.0.1:2379 -> 10.0.0.19:2379], got %v", dialed)
+	}
+	// A subsequent read must stay pinned to the healthy endpoint without re-dialing.
+	if rec2, err := st.Get(context.Background(), "/hanzo/ha/pg/writer"); err != nil || rec2.Lease.Epoch != 81 {
+		t.Fatalf("subsequent Get failed after pinning healthy endpoint: rec=%+v err=%v", rec2, err)
+	}
+	if len(dialed) != 2 {
+		t.Fatalf("expected sticky client reuse without additional dials, got %v", dialed)
 	}
 }

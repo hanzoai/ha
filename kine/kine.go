@@ -27,8 +27,10 @@ import (
 )
 
 const (
-	defaultDialTimeout = 2 * time.Second
-	defaultRPCTimeout  = 2500 * time.Millisecond
+	defaultDialTimeout      = 1500 * time.Millisecond
+	defaultRPCTimeout       = 1500 * time.Millisecond
+	defaultKeepAliveTime    = 10 * time.Second
+	defaultKeepAliveTimeout = 2 * time.Second
 )
 
 // KVClient is the minimal etcd v3 KV interface required by Store, satisfied
@@ -83,8 +85,11 @@ func NewStore(cfg Config) *Store {
 	if dialFn == nil {
 		dialFn = func(endpoints []string, dt time.Duration) (KVClient, error) {
 			return clientv3.New(clientv3.Config{
-				Endpoints:   endpoints,
-				DialTimeout: dt,
+				Endpoints:            endpoints,
+				DialTimeout:          dt,
+				DialKeepAliveTime:    defaultKeepAliveTime,
+				DialKeepAliveTimeout: defaultKeepAliveTimeout,
+				PermitWithoutStream:  true,
 			})
 		}
 	}
@@ -105,7 +110,9 @@ func (s *Store) getClient() (KVClient, error) {
 	if len(s.endpoints) == 0 {
 		return nil, errors.New("kine: no endpoints configured")
 	}
-	cli, err := s.dialFn(s.endpoints, s.dialTimeout)
+	// Dial only the leading endpoint so etcd's round_robin balancer cannot keep
+	// sending RPCs to a stalled peer after rotateAndReset pins a healthy one.
+	cli, err := s.dialFn([]string{s.endpoints[0]}, s.dialTimeout)
 	if err != nil {
 		return nil, err
 	}
@@ -212,7 +219,7 @@ func (s *Store) Create(ctx context.Context, key string, next lease.WriterLease) 
 		Then(clientv3.OpPut(key, string(payload))).
 		Commit()
 	if err != nil {
-		s.resetClient()
+		s.rotateAndReset()
 		return false, lease.Record{}, err
 	}
 	if resp.Succeeded {
@@ -250,7 +257,7 @@ func (s *Store) CompareAndSwap(ctx context.Context, key string, expectedModRev i
 		Else(clientv3.OpGet(key)).
 		Commit()
 	if err != nil {
-		s.resetClient()
+		s.rotateAndReset()
 		return false, lease.Record{}, err
 	}
 	if resp.Succeeded {
