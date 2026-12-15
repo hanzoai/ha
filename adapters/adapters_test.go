@@ -17,6 +17,7 @@ import (
 
 	"hanzo.ai/ha"
 	"hanzo.ai/ha/lease"
+	"hanzo.ai/ha/ledger"
 	"hanzo.ai/ha/quasarha"
 	"hanzo.ai/ha/topology"
 )
@@ -668,5 +669,333 @@ func TestSQLMutationBoundaryEpochFencing(t *testing.T) {
 	}
 	if _, err := coord.TerminateStaleBackends(ctx, db, ""); !errors.Is(err, lease.ErrInvalidConfig) {
 		t.Fatalf("expected ErrInvalidConfig for empty fencedAppName, got %v", err)
+	}
+}
+
+type simKVCluster struct {
+	mu    sync.RWMutex
+	roles map[string]string
+	alive map[string]bool
+	hook  fakeKVHandoff
+}
+
+func (s *simKVCluster) ping(addr string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.alive[addr]
+}
+
+func (s *simKVCluster) roleCheck(addr string) (string, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if !s.alive[addr] {
+		return "", false
+	}
+	r, ok := s.roles[addr]
+	return r, ok
+}
+
+func (s *simKVCluster) DemoteFormerMaster(_ context.Context, former, _ string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.hook.demoted = append(s.hook.demoted, former)
+	if s.alive[former] {
+		s.roles[former] = "replica"
+	}
+	return nil
+}
+
+func (s *simKVCluster) PromoteMaster(_ context.Context, cand string, _ int) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.hook.promoted = append(s.hook.promoted, cand)
+	s.roles[cand] = "master"
+	return nil
+}
+
+func TestKVCoordinatorNativeQuasarZeroSentinelFailoverAndLedger(t *testing.T) {
+	ctx := context.Background()
+	qs, err := lease.NewQuorumStore(topology.ProfileCFT3,
+		lease.NewMemoryStore("evo"),
+		lease.NewMemoryStore("dgx"),
+		lease.NewMemoryStore("van"),
+	)
+	if err != nil {
+		t.Fatalf("NewQuorumStore: %v", err)
+	}
+	voters, kvAuth := buildTestAuthority(t, quasarha.DomainDataKV, topology.ProfileCFT3)
+
+	now := time.Date(2026, 12, 14, 15, 0, 0, 0, time.UTC)
+	stateLedger, err := ledger.New(ledger.Config{
+		Store: qs,
+		Authorities: map[quasarha.Domain]*quasarha.Authority{
+			quasarha.DomainDataKV: kvAuth,
+		},
+		Now: func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("ledger.New: %v", err)
+	}
+
+	sim := &simKVCluster{
+		roles: map[string]string{
+			"10.0.0.1:6379": "master",
+			"10.0.0.2:6379": "replica",
+			"10.0.0.3:6379": "replica",
+		},
+		alive: map[string]bool{
+			"10.0.0.1:6379": true,
+			"10.0.0.2:6379": true,
+			"10.0.0.3:6379": true,
+		},
+	}
+
+	candidates := []ha.Member{
+		{ID: "evo", Addr: "10.0.0.1:6379"},
+		{ID: "dgx", Addr: "10.0.0.2:6379"},
+		{ID: "van", Addr: "10.0.0.3:6379"},
+	}
+
+	// Zero Redis Sentinels configured: strictly native Quasar + immutable ledger.
+	kv, err := NewKVCoordinator(KVCoordinatorConfig{
+		ServiceKey:         "/hanzo/ha/kv/native-master",
+		MasterName:         "hanzo-kv-prod",
+		Sentinels:          nil,
+		NativeQuasar:       true,
+		Candidates:         candidates,
+		RoleCheckFn:        sim.roleCheck,
+		PingKV:             sim.ping,
+		Store:              qs,
+		Authority:          kvAuth,
+		Ledger:             stateLedger,
+		MinReplicasToWrite: 1,
+		HandoffHook:        sim,
+		Now:                func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewKVCoordinator(NativeQuasar): %v", err)
+	}
+	if !kv.IsNativeQuasar() {
+		t.Fatal("expected IsNativeQuasar() == true")
+	}
+	if _, _, err := kv.DiscoverSentinelMaster(); !errors.Is(err, ErrKVSentinelQuorumLost) {
+		t.Fatalf("expected ErrKVSentinelQuorumLost with zero Sentinels, got %v", err)
+	}
+
+	// 1. Initial bootstrap election adopts live master evo at epoch 1 with Quasar ML-DSA-65 cert.
+	l1, err := kv.ElectMaster(ctx, 2)
+	if err != nil {
+		t.Fatalf("ElectMaster(bootstrap): %v", err)
+	}
+	if l1.Node != "evo" || l1.Epoch != 1 || l1.QuasarCert == nil {
+		t.Fatalf("unexpected bootstrap KV lease: %+v", l1)
+	}
+
+	// DiscoverNativeMaster confirms evo@1 without any Sentinel.
+	m1, disc1, err := kv.DiscoverNativeMaster(ctx)
+	if err != nil || m1.ID != "evo" || disc1.Epoch != 1 {
+		t.Fatalf("DiscoverNativeMaster(1) = (%+v, %+v, %v)", m1, disc1, err)
+	}
+
+	// Re-running ElectMaster while evo is healthy & unexpired does not churn epoch.
+	same, err := kv.ElectMaster(ctx, 2)
+	if err != nil || same.Epoch != 1 || same.Node != "evo" {
+		t.Fatalf("expected stable epoch 1 on healthy ElectMaster, got %+v err=%v", same, err)
+	}
+
+	// 2. Kill evo: DiscoverNativeMaster fails closed, ElectMaster fails over to healthy replica at epoch 2.
+	sim.mu.Lock()
+	sim.alive["10.0.0.1:6379"] = false
+	sim.mu.Unlock()
+	now = now.Add(5 * time.Second)
+
+	if _, _, err := kv.DiscoverNativeMaster(ctx); !errors.Is(err, ErrKVNoHealthyMaster) {
+		t.Fatalf("expected ErrKVNoHealthyMaster after master outage, got %v", err)
+	}
+
+	l2, err := kv.ElectMaster(ctx, 1)
+	if err != nil {
+		t.Fatalf("ElectMaster(failover): %v", err)
+	}
+	if l2.Node == "evo" || l2.Epoch != 2 || l2.QuasarCert == nil {
+		t.Fatalf("unexpected failover KV lease: %+v", l2)
+	}
+	if len(sim.hook.demoted) != 1 || sim.hook.demoted[0] != "10.0.0.1:6379" {
+		t.Fatalf("expected former master demotion, got %v", sim.hook.demoted)
+	}
+
+	// DiscoverNativeMaster now returns the newly promoted epoch-2 master.
+	m2, disc2, err := kv.DiscoverNativeMaster(ctx)
+	if err != nil || m2.ID != l2.Node || disc2.Epoch != 2 {
+		t.Fatalf("DiscoverNativeMaster(2) = (%+v, %+v, %v)", m2, disc2, err)
+	}
+
+	// Stale epoch-1 master is fenced; epoch-2 master passes.
+	if err := kv.VerifyMasterEpoch(l1); !errors.Is(err, ha.ErrStaleRound) {
+		t.Fatalf("expected stale epoch 1 KV master rejected, got %v", err)
+	}
+	if err := kv.VerifyMasterEpoch(l2); err != nil {
+		t.Fatalf("expected epoch 2 KV master admitted, got %v", err)
+	}
+
+	// 3. Lose Quasar voter quorum (only 1/3 voters online): next failover MUST fail closed!
+	sim.mu.Lock()
+	sim.alive[l2.Addr] = false
+	sim.mu.Unlock()
+	voters[1].SetOnline(false)
+	voters[2].SetOnline(false)
+	now = now.Add(5 * time.Second)
+
+	if _, err := kv.ElectMaster(ctx, 1); !errors.Is(err, quasarha.ErrQuorumNotReached) {
+		t.Fatalf("expected ErrQuorumNotReached under minority Quasar partition, got %v", err)
+	}
+
+	// 4. Verify the immutable Quasar ledger contains exact grant -> demote -> failover history.
+	rep, err := stateLedger.Verify(ctx)
+	if err != nil {
+		t.Fatalf("stateLedger.Verify: %v", err)
+	}
+	if rep.Height != 3 || rep.BlocksVerified != 3 || rep.CertsVerified != 2 {
+		t.Fatalf("unexpected KV ledger report: %+v", rep)
+	}
+	blocks, err := stateLedger.List(ctx, 1, 0)
+	if err != nil || len(blocks) != 3 {
+		t.Fatalf("stateLedger.List: len=%d err=%v", len(blocks), err)
+	}
+	if blocks[0].Action != ledger.ActionGrant || blocks[1].Action != ledger.ActionDemote || blocks[2].Action != ledger.ActionFailover {
+		t.Fatalf("unexpected KV ledger actions: [%s, %s, %s]", blocks[0].Action, blocks[1].Action, blocks[2].Action)
+	}
+	if blocks[2].Metadata["mode"] != "native-quasar" {
+		t.Fatalf("expected mode=native-quasar metadata, got %+v", blocks[2].Metadata)
+	}
+
+	st1, _, err := stateLedger.StateAt(ctx, 1)
+	if err != nil || st1["/hanzo/ha/kv/native-master"].Owner != "evo" || st1["/hanzo/ha/kv/native-master"].Epoch != 1 {
+		t.Fatalf("StateAt(1) = (%+v, %v)", st1, err)
+	}
+	st3, _, err := stateLedger.StateAt(ctx, 3)
+	if err != nil || st3["/hanzo/ha/kv/native-master"].Owner != l2.Node || st3["/hanzo/ha/kv/native-master"].Epoch != 2 {
+		t.Fatalf("StateAt(3) = (%+v, %v)", st3, err)
+	}
+}
+
+type fakeSQLRejoiner struct {
+	rejoined []string
+}
+
+func (r *fakeSQLRejoiner) ConfigureStandby(_ context.Context, nodeID string, _ lease.WriterLease) error {
+	r.rejoined = append(r.rejoined, nodeID)
+	return nil
+}
+
+func TestSQLCoordinatorRecordsCertifiedTransitionsInQuasarLedger(t *testing.T) {
+	ctx := context.Background()
+	qs, err := lease.NewQuorumStore(topology.ProfileCFT3,
+		lease.NewMemoryStore("evo"),
+		lease.NewMemoryStore("dgx"),
+		lease.NewMemoryStore("van"),
+	)
+	if err != nil {
+		t.Fatalf("NewQuorumStore: %v", err)
+	}
+	_, sqlAuth := buildTestAuthority(t, quasarha.DomainDataSQL, topology.ProfileCFT3)
+
+	now := time.Date(2026, 12, 14, 16, 0, 0, 0, time.UTC)
+	stateLedger, err := ledger.New(ledger.Config{
+		Store: qs,
+		Authorities: map[quasarha.Domain]*quasarha.Authority{
+			quasarha.DomainDataSQL: sqlAuth,
+		},
+		Now: func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("ledger.New: %v", err)
+	}
+
+	pgExec := &fakeSQLExec{}
+	fencer := &PostgresFencer{
+		Connect: func(_ context.Context, _ string) (SQLExecutor, SQLExecutor, func(), error) {
+			return pgExec, pgExec, nil, nil
+		},
+		Now: func() time.Time { return now },
+	}
+	promoter := &fakePromoter{}
+	rejoiner := &fakeSQLRejoiner{}
+
+	const key = "/hanzo/ha/pg/ledger-writer"
+	coord, err := NewSQLCoordinator(SQLCoordinatorConfig{
+		ServiceKey: key,
+		Store:      qs,
+		Authority:  sqlAuth,
+		Ledger:     stateLedger,
+		Fencer:     fencer,
+		Promoter:   promoter,
+		Durability: DurabilityPolicy{Mode: FinancialSyncStrict, MinSyncStandbys: 1},
+		Now:        func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewSQLCoordinator: %v", err)
+	}
+
+	healthySync := ReplicationStatus{SynchronousCommitEnabled: true, SyncStandbysHealthy: 1}
+
+	// 1. Bootstrap primary evo@1 -> appends certified grant block (height 1).
+	res1, err := coord.Promote(ctx, ha.Member{ID: "evo", Addr: "10.0.0.1:5432"}, healthySync, nil)
+	if err != nil || res1.Lease.Epoch != 1 {
+		t.Fatalf("Promote(1): res=%+v err=%v", res1, err)
+	}
+
+	// 2. Failover to dgx@2 -> fences evo (height 2) and appends certified failover block (height 3).
+	now = now.Add(5 * time.Second)
+	res2, err := coord.Promote(ctx, ha.Member{ID: "dgx", Addr: "10.0.0.2:5432"}, healthySync, nil)
+	if err != nil || res2.Lease.Epoch != 2 || res2.FencingProof == nil {
+		t.Fatalf("Promote(2): res=%+v err=%v", res2, err)
+	}
+
+	// 3. Rejoin former primary evo as standby -> appends demote block (height 4) while preserving dgx@2 active.
+	now = now.Add(5 * time.Second)
+	cur, err := coord.RejoinAsStandby(ctx, ha.Member{ID: "evo", Addr: "10.0.0.1:5432"}, rejoiner)
+	if err != nil || cur.Node != "dgx" || cur.Epoch != 2 || len(rejoiner.rejoined) != 1 {
+		t.Fatalf("RejoinAsStandby: cur=%+v rejoined=%v err=%v", cur, rejoiner.rejoined, err)
+	}
+
+	// 4. Full fail-closed ledger verification and historical replay.
+	rep, err := stateLedger.Verify(ctx)
+	if err != nil {
+		t.Fatalf("stateLedger.Verify: %v", err)
+	}
+	if rep.Height != 4 || rep.BlocksVerified != 4 || rep.CertsVerified != 2 {
+		t.Fatalf("unexpected SQL ledger VerifyReport: %+v", rep)
+	}
+	if st := rep.CommittedStates[key]; st.Owner != "dgx" || st.Epoch != 2 {
+		t.Fatalf("expected active SQL owner dgx@2 after standby rejoin, got %+v", st)
+	}
+
+	blocks, err := stateLedger.List(ctx, 1, 0)
+	if err != nil || len(blocks) != 4 {
+		t.Fatalf("stateLedger.List: len=%d err=%v", len(blocks), err)
+	}
+	wantActions := []string{ledger.ActionGrant, ledger.ActionFence, ledger.ActionFailover, ledger.ActionDemote}
+	for i, want := range wantActions {
+		if blocks[i].Action != want {
+			t.Fatalf("block %d action = %q, want %q", i+1, blocks[i].Action, want)
+		}
+	}
+	if blocks[1].Metadata["fencing_proof_hash"] != res2.FencingProof.ProofHash {
+		t.Fatalf("fence block missing fencing_proof_hash: %+v", blocks[1].Metadata)
+	}
+
+	// Historical replay at height 1 -> evo@1; height 2 -> fenced (empty); height 3 & 4 -> dgx@2.
+	st1, _, err := stateLedger.StateAt(ctx, 1)
+	if err != nil || st1[key].Owner != "evo" || st1[key].Epoch != 1 {
+		t.Fatalf("StateAt(1) = (%+v, %v)", st1, err)
+	}
+	st2, _, err := stateLedger.StateAt(ctx, 2)
+	if err != nil || len(st2) != 0 {
+		t.Fatalf("StateAt(2) expected fenced empty state, got (%+v, %v)", st2, err)
+	}
+	st4, _, err := stateLedger.StateAt(ctx, 4)
+	if err != nil || st4[key].Owner != "dgx" || st4[key].Epoch != 2 {
+		t.Fatalf("StateAt(4) = (%+v, %v)", st4, err)
 	}
 }

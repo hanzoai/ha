@@ -23,6 +23,7 @@ import (
 
 	"hanzo.ai/ha"
 	"hanzo.ai/ha/lease"
+	"hanzo.ai/ha/ledger"
 	"hanzo.ai/ha/quasarha"
 )
 
@@ -342,6 +343,7 @@ type SQLCoordinatorConfig struct {
 	ServiceKey string
 	Store      lease.Store
 	Authority  *quasarha.Authority
+	Ledger     *ledger.Ledger
 	Fencer     SQLFencer
 	Promoter   SQLPromoter
 	Durability DurabilityPolicy
@@ -363,6 +365,7 @@ type SQLCoordinator struct {
 	key        string
 	store      lease.Store
 	authority  *quasarha.Authority
+	ledger     *ledger.Ledger
 	fencer     SQLFencer
 	promoter   SQLPromoter
 	durability DurabilityPolicy
@@ -390,6 +393,7 @@ func NewSQLCoordinator(cfg SQLCoordinatorConfig) (*SQLCoordinator, error) {
 		key:        cfg.ServiceKey,
 		store:      cfg.Store,
 		authority:  cfg.Authority,
+		ledger:     cfg.Ledger,
 		fencer:     cfg.Fencer,
 		promoter:   cfg.Promoter,
 		durability: cfg.Durability,
@@ -549,9 +553,11 @@ func (c *SQLCoordinator) Promote(
 	}
 	prevEpoch := uint64(0)
 	prevPrimary := ""
+	prevAddr := ""
 	if rec.Exists {
 		prevEpoch = rec.Lease.Epoch
 		prevPrimary = rec.Lease.Node
+		prevAddr = rec.Lease.Addr
 	}
 	nextEpoch := prevEpoch + 1
 
@@ -619,6 +625,64 @@ func (c *SQLCoordinator) Promote(
 	if c.promoter != nil {
 		if err := c.promoter.PromoteStandby(ctx, candidate.ID, nextEpoch, dur); err != nil {
 			return SQLPromotionResult{}, err
+		}
+	}
+
+	if c.ledger != nil {
+		if proofPtr != nil {
+			if _, err := c.ledger.Append(ctx, ledger.Entry{
+				Domain: quasarha.DomainDataSQL,
+				Key:    c.key,
+				Action: ledger.ActionFence,
+				Epoch:  prevEpoch,
+				Owner:  prevPrimary,
+				Addr:   prevAddr,
+				Metadata: map[string]string{
+					"method":              proofPtr.Method,
+					"fencing_proof_hash":  proofPtr.ProofHash,
+					"terminated_backends": strconv.Itoa(proofPtr.TerminatedBackends),
+					"target_owner":        candidate.ID,
+					"target_epoch":        strconv.FormatUint(nextEpoch, 10),
+				},
+				Timestamp: proofPtr.FencedAt,
+			}, nil); err != nil {
+				return SQLPromotionResult{}, fmt.Errorf("adapters/sql: record fence in ledger: %w", err)
+			}
+		}
+
+		action := ledger.ActionGrant
+		if rec.Exists {
+			if prevPrimary != candidate.ID {
+				action = ledger.ActionFailover
+			} else {
+				action = ledger.ActionReacquire
+			}
+		}
+		meta := map[string]string{
+			"durability_mode":    string(dur.Mode),
+			"synchronous_commit": dur.PostgresSynchronousCommit,
+		}
+		if proofHash != "" {
+			meta["fencing_proof_hash"] = proofHash
+		}
+		if dur.DegradedByOverride && dur.Override != nil {
+			meta["degraded_by_override"] = "true"
+			meta["override_operator"] = dur.Override.OperatorID
+			if dur.Override.TicketID != "" {
+				meta["override_ticket"] = dur.Override.TicketID
+			}
+		}
+		if _, err := c.ledger.Append(ctx, ledger.Entry{
+			Domain:    quasarha.DomainDataSQL,
+			Key:       c.key,
+			Action:    action,
+			Epoch:     next.Epoch,
+			Owner:     next.Node,
+			Addr:      next.Addr,
+			Metadata:  meta,
+			Timestamp: now,
+		}, next.QuasarCert); err != nil {
+			return SQLPromotionResult{}, fmt.Errorf("adapters/sql: record %s in ledger: %w", action, err)
 		}
 	}
 
@@ -755,6 +819,7 @@ func (c *SQLCoordinator) RejoinAsStandby(
 	if formerPrimary.ID == current.Node {
 		return lease.WriterLease{}, fmt.Errorf("%w: %s is already the authoritative primary at epoch %d", lease.ErrInvalidConfig, formerPrimary.ID, current.Epoch)
 	}
+	var rejoinProofHash string
 	if c.fencer != nil {
 		proof, err := c.fencer.Fence(ctx, formerPrimary.ID)
 		if err != nil {
@@ -763,12 +828,35 @@ func (c *SQLCoordinator) RejoinAsStandby(
 		if !proof.Verified || !proof.WritesRejected || proof.ProofHash == "" {
 			return lease.WriterLease{}, fmt.Errorf("%w: unverified fencing proof before standby rejoin for %s", ErrFenceVerificationFailed, formerPrimary.ID)
 		}
+		rejoinProofHash = proof.ProofHash
 	}
 	if err := rejoiner.ConfigureStandby(ctx, formerPrimary.ID, current); err != nil {
 		return lease.WriterLease{}, err
 	}
 	if err := c.fence.Admit(current.ToHaLease()); err != nil {
 		return lease.WriterLease{}, err
+	}
+	if c.ledger != nil {
+		meta := map[string]string{
+			"rejoined_as":    "standby",
+			"active_primary": current.Node,
+			"active_addr":    current.Addr,
+		}
+		if rejoinProofHash != "" {
+			meta["fencing_proof_hash"] = rejoinProofHash
+		}
+		if _, err := c.ledger.Append(ctx, ledger.Entry{
+			Domain:    quasarha.DomainDataSQL,
+			Key:       c.key,
+			Action:    ledger.ActionDemote,
+			Epoch:     current.Epoch,
+			Owner:     formerPrimary.ID,
+			Addr:      formerPrimary.Addr,
+			Metadata:  meta,
+			Timestamp: now,
+		}, nil); err != nil {
+			return lease.WriterLease{}, fmt.Errorf("adapters/sql: record standby rejoin in ledger: %w", err)
+		}
 	}
 	return current, nil
 }

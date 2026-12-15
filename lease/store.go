@@ -47,6 +47,7 @@ type WriterLease struct {
 	UpdatedAt        time.Time                  `json:"updated_at"`
 	FencingProofHash string                     `json:"fencing_proof_hash,omitempty"`
 	QuasarCert       *quasarha.LeaseCertificate `json:"quasar_cert,omitempty"`
+	Payload          string                     `json:"payload,omitempty"`
 }
 
 // ToHaLease projects this WriterLease onto root package ha's minimal fenced value.

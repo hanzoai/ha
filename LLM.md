@@ -10,7 +10,9 @@
 2. **Quorum Honesty:** NEVER conflate 3-node `2/3` CFT control-plane quorum (`topology.ProfileCFT3`) with HIP-0125's 7-voter `5/7` BFT finality (`topology.ProfileBFT7HIP0125`). Reject weakened thresholds (`2Q - N <= f` for BFT) and reject broken fault-domain placements such as `2-2-1` across 3 hosts for 5-voter BFT.
 3. **Rendezvous Placement vs Write Authority:** `ha.Owner`, `ha.IsOwner`, `ha.Replicas`, and `ha.RankPreferences` are STRICTLY for advisory placement preferences / pre-warm ordering (`PlacementPreference.Authoritative == false`). They are coordination-free and non-authoritative during partitions. Write authority MUST come from a quorum-fenced `ha.Lease` (`lease.Elector` / `quasarha.Authority`) validated by `ha.EpochFence`.
 4. **Kill `hanzo-ha-proxy` via `hanzo-ingress`:** Dynamic L4/L7 routing lives in `github.com/hanzoai/ha/ingress` (`DynamicProvider`, `Snapshot`, `EpochConnectionTracker`, PG/Hanzo KV/HTTP/TCP probes) so `hanzo-ingress` absorbs all TCP/HTTP HA failover and connection epoch fencing natively.
-5. **Fail-Closed Everywhere:** On quorum loss (`ErrQuorumLost`), stale/regressive epoch (`ErrStaleRound` / `ErrStaleEpoch`), invalid Quasar PQ cert (`ErrCertInvalid`), missing SQL `FinancialSyncStrict` standby without an audited override, or unverified outgoing primary fencing, ALWAYS fail closed.
+5. **Fail-Closed Everywhere:** On quorum loss (`ErrQuorumLost`), stale/regressive epoch (`ErrStaleRound` / `ErrStaleEpoch`), invalid Quasar PQ cert (`ErrCertInvalid`), ledger tampering (`ledger.ErrIntegrityFailure`), missing SQL `FinancialSyncStrict` standby without an audited override, or unverified outgoing primary fencing, ALWAYS fail closed.
+6. **Immutable Quasar State Ledger (`ledger/`):** Every certified writer lease grant, failover, fencing proof, demotion, and membership transition can be appended to the hash-chained Quasar blockchain state ledger (`hanzo.ai/ha/ledger`) backed by create-only CAS (`ModRevision == 0` at `/hanzo/ha/ledger/blocks/<20-digit-height>`) and a CAS head pointer (`/hanzo/ha/ledger/head`). `Ledger.Verify` walks `1..head` fail-closed over contiguous heights, `PrevHash`, deterministic `StateRoot`, `BlockHash`, and ML-DSA-65 `QuasarCert` signatures, and `Ledger.StateAt` replays exact historical state at any height.
+7. **Sentinel-Free Native Quasar KV (`adapters/kv.go`):** `KVCoordinator` supports zero-Sentinel native Quasar mode (`NativeQuasar: true` and/or empty `Sentinels` with `Candidates` + `RoleCheckFn`), executing master discovery (`DiscoverNativeMaster`), election/failover (`ElectMaster`), epoch fencing (`VerifyMasterEpoch`), and optional immutable `ledger.Ledger` recording strictly via Quasar consensus without Redis Sentinel. Legacy Sentinel mode remains supported for backward compatibility.
 
 ## Package Layout & Import DAG
 
@@ -18,10 +20,11 @@
 ha (root, zero external deps)
   └── topology       (node admission, liveness, fault domains, CFT vs BFT profiles)
         └── quasarha (github.com/luxfi/consensus/protocol/quasar ML-DSA-65 WeightedQuorumCert)
-              └── lease   (QuorumStore, MemoryStore, Elector CAS + monotonic epochs + Quasar certs)
+              └── lease    (QuorumStore, MemoryStore, Elector CAS + monotonic epochs + Quasar certs)
+                    ├── ledger   (immutable hash-chained Quasar state ledger, StateRoot, Verify, StateAt)
                     ├── kine     (hanzoai/kine etcd v3 KV.Txn ModRevision CAS adapter)
                     ├── ingress  (DynamicProvider + EpochConnectionTracker for hanzo-ingress)
-                    └── adapters (SQL PG18, Hanzo KV, S3, Datastore, Base, Cloud, Chain hanzod/luxd/zood)
+                    └── adapters (SQL PG18 + Ledger, Hanzo KV Native Quasar & Sentinel + Ledger, S3, Datastore, Base, Cloud, Chain hanzod/luxd/zood)
 ```
 
 ## Domains Secured by Quasar (`quasarha.Domain`)
@@ -29,7 +32,7 @@ ha (root, zero external deps)
 - `DomainCloud` (`0x48410001`) — Cloud API/gateway singletons, billing sweep, KMS rotation
 - `DomainIngress` (`0x48410002`) — `hanzo-ingress` dynamic pinned-writer routes & connection epoch fencing
 - `DomainDataSQL` (`0x48410003`) — PostgreSQL 18 primary failover, `PostgresFencer`, `FinancialSyncStrict`
-- `DomainDataKV` (`0x48410004`) — Hanzo KV (`hanzoai/kv`) Sentinel quorum & fenced master handoff
+- `DomainDataKV` (`0x48410004`) — Hanzo KV (`hanzoai/kv`) Sentinel-free native Quasar election/failover, legacy Sentinel quorum, fenced master handoff & ledger recording
 - `DomainDataS3` (`0x48410005`) — Hanzo S3 filer/master metadata & erasure placement preferences
 - `DomainDataDatastore` (`0x48410006`) — Hanzo Datastore shard leader & DDL epoch fencing
 - `DomainDataBase` (`0x48410007`) — Hanzo Base per-org VFS writer leases & locality
