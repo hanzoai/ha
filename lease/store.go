@@ -247,13 +247,17 @@ func (q *QuorumStore) Get(ctx context.Context, key string) (Record, error) {
 	}
 	results := make([]res, len(q.peers))
 	var wg sync.WaitGroup
-	for i, p := range q.peers {
+	for i := 1; i < len(q.peers); i++ {
 		wg.Add(1)
 		go func(idx int, peer Peer) {
 			defer wg.Done()
 			r, err := peer.Get(ctx, key)
 			results[idx] = res{rec: r, err: err}
-		}(i, p)
+		}(i, q.peers[i])
+	}
+	if len(q.peers) > 0 {
+		r, err := q.peers[0].Get(ctx, key)
+		results[0] = res{rec: r, err: err}
 	}
 	wg.Wait()
 
@@ -292,13 +296,17 @@ func (q *QuorumStore) Create(ctx context.Context, key string, next WriterLease) 
 	}
 	results := make([]res, len(q.peers))
 	var wg sync.WaitGroup
-	for i, p := range q.peers {
+	for i := 1; i < len(q.peers); i++ {
 		wg.Add(1)
 		go func(idx int, peer Peer) {
 			defer wg.Done()
 			ok, r, err := peer.Create(ctx, key, next)
 			results[idx] = res{ok: ok, rec: r, err: err}
-		}(i, p)
+		}(i, q.peers[i])
+	}
+	if len(q.peers) > 0 {
+		ok, r, err := q.peers[0].Create(ctx, key, next)
+		results[0] = res{ok: ok, rec: r, err: err}
 	}
 	wg.Wait()
 
@@ -342,13 +350,17 @@ func (q *QuorumStore) CompareAndSwap(ctx context.Context, key string, expectedMo
 	}
 	results := make([]res, len(q.peers))
 	var wg sync.WaitGroup
-	for i, p := range q.peers {
+	for i := 1; i < len(q.peers); i++ {
 		wg.Add(1)
 		go func(idx int, peer Peer) {
 			defer wg.Done()
 			ok, r, err := peer.CompareAndSwap(ctx, key, expectedModRev, next)
 			results[idx] = res{ok: ok, rec: r, err: err}
-		}(i, p)
+		}(i, q.peers[i])
+	}
+	if len(q.peers) > 0 {
+		ok, r, err := q.peers[0].CompareAndSwap(ctx, key, expectedModRev, next)
+		results[0] = res{ok: ok, rec: r, err: err}
 	}
 	wg.Wait()
 

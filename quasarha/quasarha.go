@@ -17,9 +17,11 @@
 package quasarha
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/sha3"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -254,19 +256,69 @@ type AuthorityConfig struct {
 	Voters      []VoterSigner
 }
 
+// committedVoter holds immutable per-voter verification material derived once
+// from the committed WeightedValidatorSet at Authority/Verifier construction:
+// the canonical leaf fields, Merkle inclusion proof, and pre-unpacked FIPS 204
+// ML-DSA-65 public key.
+type committedVoter struct {
+	validatorID [32]byte
+	pubBytes    []byte
+	pubKey      *mldsa.PublicKey
+	weight      uint64
+	keyVersion  uint32
+	paramSetID  uint8
+	proof       *quasar.WeightedInclusionProof
+}
+
+func buildCommittedVoters(wset *quasar.WeightedValidatorSet) (map[[32]byte]*committedVoter, map[[32]byte]int, []uint64, error) {
+	sorted := wset.Leaves()
+	committed := make(map[[32]byte]*committedVoter, len(sorted))
+	leafIndices := make(map[[32]byte]int, len(sorted))
+	weights := make([]uint64, len(sorted))
+	for i, leaf := range sorted {
+		leafIndices[leaf.ValidatorID] = i
+		weights[i] = leaf.VotingWeight
+		proof, err := wset.InclusionProof(i)
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("inclusion proof for leaf %d: %w", i, err)
+		}
+		var pk *mldsa.PublicKey
+		if leaf.ParameterSetID == uint8(quasar.QuorumSchemeMLDSA65) {
+			if parsed, perr := mldsa.PublicKeyFromBytes(leaf.PublicKey, mldsa.MLDSA65); perr == nil {
+				pk = parsed
+			}
+		}
+		committed[leaf.ValidatorID] = &committedVoter{
+			validatorID: leaf.ValidatorID,
+			pubBytes:    append([]byte(nil), leaf.PublicKey...),
+			pubKey:      pk,
+			weight:      leaf.VotingWeight,
+			keyVersion:  leaf.KeyVersion,
+			paramSetID:  leaf.ParameterSetID,
+			proof:       proof,
+		}
+	}
+	return committed, leafIndices, weights, nil
+}
+
 // Authority certifies and verifies fenced writer leases and checkpoints using
 // real Lux Quasar post-quantum WeightedQuorumCerts (FIPS 204 ML-DSA-65).
 type Authority struct {
-	domain       Domain
-	profile      topology.QuorumProfile
-	networkID    uint32
-	setEpoch     uint64
-	fipsCtx      []byte
-	minThreshold uint64
-	validatorSet *quasar.WeightedValidatorSet
-	voters       []VoterSigner
-	leafIndices  map[[32]byte]int
-	height       atomic.Uint64
+	domain          Domain
+	chainID         uint32
+	profile         topology.QuorumProfile
+	networkID       uint32
+	setEpoch        uint64
+	fipsCtx         []byte
+	minThreshold    uint64
+	validatorRoot   [48]byte
+	validatorSet    *quasar.WeightedValidatorSet
+	verifierCfg     quasar.QuorumVerifierConfig
+	voters          []VoterSigner
+	voterMeta       []*committedVoter
+	committedVoters map[[32]byte]*committedVoter
+	leafIndices     map[[32]byte]int
+	height          atomic.Uint64
 }
 
 // NewAuthority validates the quorum profile and fault-domain placement, commits
@@ -311,19 +363,14 @@ func NewAuthority(cfg AuthorityConfig) (*Authority, error) {
 		return nil, fmt.Errorf("%w: build weighted validator set: %v", ErrInvalidAuthorityConfig, err)
 	}
 
-	sorted := wset.Leaves()
-	leafIndices := make(map[[32]byte]int, len(sorted))
-	for i, leaf := range sorted {
-		leafIndices[leaf.ValidatorID] = i
+	committed, leafIndices, weights, err := buildCommittedVoters(wset)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidAuthorityConfig, err)
 	}
 
 	// Derive the minimum weight threshold corresponding to Profile.Quorum
 	// (smallest sum of Profile.Quorum voters so weight threshold never weakens
 	// the profile's voter quorum count).
-	weights := make([]uint64, len(sorted))
-	for i, l := range sorted {
-		weights[i] = l.VotingWeight
-	}
 	// Simple insertion sort ascending.
 	for i := 1; i < len(weights); i++ {
 		for j := i; j > 0 && weights[j] < weights[j-1]; j-- {
@@ -343,20 +390,36 @@ func NewAuthority(cfg AuthorityConfig) (*Authority, error) {
 	if len(fipsCtx) == 0 {
 		fipsCtx = []byte(DefaultFIPSContext)
 	}
+	fipsCtxCopy := append([]byte(nil), fipsCtx...)
 
 	votersCopy := make([]VoterSigner, len(cfg.Voters))
-	copy(votersCopy, cfg.Voters)
+	voterMeta := make([]*committedVoter, len(cfg.Voters))
+	for i, v := range cfg.Voters {
+		votersCopy[i] = v
+		voterMeta[i] = committed[v.ValidatorID()]
+	}
 
 	return &Authority{
-		domain:       cfg.Domain,
-		profile:      cfg.Profile,
-		networkID:    netID,
-		setEpoch:     setEpoch,
-		fipsCtx:      append([]byte(nil), fipsCtx...),
-		minThreshold: minThreshold,
-		validatorSet: wset,
-		voters:       votersCopy,
-		leafIndices:  leafIndices,
+		domain:        cfg.Domain,
+		chainID:       cfg.Domain.ChainID(),
+		profile:       cfg.Profile,
+		networkID:     netID,
+		setEpoch:      setEpoch,
+		fipsCtx:       fipsCtxCopy,
+		minThreshold:  minThreshold,
+		validatorRoot: wset.Root(),
+		validatorSet:  wset,
+		verifierCfg: quasar.QuorumVerifierConfig{
+			AllowedSchemes: map[quasar.QuorumSchemeID]bool{
+				quasar.QuorumSchemeMLDSA65: true,
+			},
+			Context:      fipsCtxCopy,
+			MinThreshold: minThreshold,
+		},
+		voters:          votersCopy,
+		voterMeta:       voterMeta,
+		committedVoters: committed,
+		leafIndices:     leafIndices,
 	}, nil
 }
 
@@ -491,12 +554,9 @@ func NewVerifier(voters []PublicVoter, domain Domain, opts ...VerifierOption) (*
 		return nil, fmt.Errorf("%w: build weighted validator set: %v", ErrInvalidAuthorityConfig, err)
 	}
 
-	sorted := wset.Leaves()
-	leafIndices := make(map[[32]byte]int, len(sorted))
-	weights := make([]uint64, len(sorted))
-	for i, leaf := range sorted {
-		leafIndices[leaf.ValidatorID] = i
-		weights[i] = leaf.VotingWeight
+	committed, leafIndices, weights, err := buildCommittedVoters(wset)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidAuthorityConfig, err)
 	}
 	for i := 1; i < len(weights); i++ {
 		for j := i; j > 0 && weights[j] < weights[j-1]; j-- {
@@ -516,17 +576,28 @@ func NewVerifier(voters []PublicVoter, domain Domain, opts ...VerifierOption) (*
 	if len(fipsCtx) == 0 {
 		fipsCtx = []byte(DefaultFIPSContext)
 	}
+	fipsCtxCopy := append([]byte(nil), fipsCtx...)
 
 	return &Authority{
-		domain:       domain,
-		profile:      profile,
-		networkID:    netID,
-		setEpoch:     setEpoch,
-		fipsCtx:      append([]byte(nil), fipsCtx...),
-		minThreshold: minThreshold,
-		validatorSet: wset,
-		voters:       nil, // verify-only: holds no signing keys
-		leafIndices:  leafIndices,
+		domain:        domain,
+		chainID:       domain.ChainID(),
+		profile:       profile,
+		networkID:     netID,
+		setEpoch:      setEpoch,
+		fipsCtx:       fipsCtxCopy,
+		minThreshold:  minThreshold,
+		validatorRoot: wset.Root(),
+		validatorSet:  wset,
+		verifierCfg: quasar.QuorumVerifierConfig{
+			AllowedSchemes: map[quasar.QuorumSchemeID]bool{
+				quasar.QuorumSchemeMLDSA65: true,
+			},
+			Context:      fipsCtxCopy,
+			MinThreshold: minThreshold,
+		},
+		voters:          nil, // verify-only: holds no signing keys
+		committedVoters: committed,
+		leafIndices:     leafIndices,
 	}, nil
 }
 
@@ -537,7 +608,7 @@ func (a *Authority) Domain() Domain { return a.domain }
 func (a *Authority) Profile() topology.QuorumProfile { return a.profile }
 
 // ValidatorSetRoot returns the 48-byte Quasar Merkle commitment over all voters.
-func (a *Authority) ValidatorSetRoot() [48]byte { return a.validatorSet.Root() }
+func (a *Authority) ValidatorSetRoot() [48]byte { return a.validatorRoot }
 
 // MinThreshold returns the pinned quorum weight floor enforced on every cert.
 func (a *Authority) MinThreshold() uint64 { return a.minThreshold }
@@ -545,26 +616,35 @@ func (a *Authority) MinThreshold() uint64 { return a.minThreshold }
 // LeaseValueHash deterministically binds a domain, key, owner, address, epoch,
 // and quorum profile into a 32-byte Quasar ValueHash.
 func LeaseValueHash(domain Domain, profile topology.QuorumProfile, lease ha.Lease) [32]byte {
-	h := sha256.New()
-	writePart := func(s string) {
-		var lenBuf [4]byte
-		binary.BigEndian.PutUint32(lenBuf[:], uint32(len(s)))
-		_, _ = h.Write(lenBuf[:])
-		_, _ = h.Write([]byte(s))
+	const prefix = "hanzo/ha/lease/v1"
+	total := (4 + len(prefix)) +
+		(4 + len(domain)) +
+		(4 + len(profile.Name)) +
+		(4 + len(profile.Model)) +
+		(4 + len(lease.Key)) +
+		(4 + len(lease.Owner.ID)) +
+		(4 + len(lease.Owner.Addr)) + 8
+
+	var stackBuf [256]byte
+	var buf []byte
+	if total <= len(stackBuf) {
+		buf = stackBuf[:0]
+	} else {
+		buf = make([]byte, 0, total)
 	}
-	writePart("hanzo/ha/lease/v1")
-	writePart(string(domain))
-	writePart(profile.Name)
-	writePart(string(profile.Model))
-	writePart(lease.Key)
-	writePart(lease.Owner.ID)
-	writePart(lease.Owner.Addr)
-	var u64 [8]byte
-	binary.BigEndian.PutUint64(u64[:], uint64(lease.Round))
-	_, _ = h.Write(u64[:])
-	var out [32]byte
-	copy(out[:], h.Sum(nil))
-	return out
+	appendPart := func(s string) {
+		buf = binary.BigEndian.AppendUint32(buf, uint32(len(s)))
+		buf = append(buf, s...)
+	}
+	appendPart(prefix)
+	appendPart(string(domain))
+	appendPart(profile.Name)
+	appendPart(string(profile.Model))
+	appendPart(lease.Key)
+	appendPart(lease.Owner.ID)
+	appendPart(lease.Owner.Addr)
+	buf = binary.BigEndian.AppendUint64(buf, uint64(lease.Round))
+	return sha256.Sum256(buf)
 }
 
 func (a *Authority) baseEnvelope(height uint64, round uint32, qcType uint8, valueHash [32]byte) quasar.QuorumMessageEnvelope {
@@ -579,24 +659,14 @@ func (a *Authority) baseEnvelope(height uint64, round uint32, qcType uint8, valu
 		VerifierID:       config.VerifierDirectWeightedQuorumPQ,
 		EffectivePolicy:  1,
 		NetworkID:        a.networkID,
-		ChainID:          a.domain.ChainID(),
+		ChainID:          a.chainID,
 		Epoch:            a.setEpoch,
 		Height:           height,
 		Round:            round,
 		ValueHash:        valueHash,
 		QCType:           qcType,
-		ValidatorSetRoot: a.validatorSet.Root(),
+		ValidatorSetRoot: a.validatorRoot,
 		QuorumThreshold:  a.minThreshold,
-	}
-}
-
-func (a *Authority) verifierConfig() quasar.QuorumVerifierConfig {
-	return quasar.QuorumVerifierConfig{
-		AllowedSchemes: map[quasar.QuorumSchemeID]bool{
-			quasar.QuorumSchemeMLDSA65: true,
-		},
-		Context:      a.fipsCtx,
-		MinThreshold: a.minThreshold,
 	}
 }
 
@@ -637,42 +707,36 @@ func (a *Authority) certify(ctx context.Context, lease ha.Lease, qcType uint8) (
 	results := make([]voteRes, len(a.voters))
 	var wg sync.WaitGroup
 	for i, voter := range a.voters {
+		meta := a.voterMeta[i]
+		if meta == nil {
+			continue
+		}
 		wg.Add(1)
-		go func(idx int, v VoterSigner) {
+		go func(idx int, v VoterSigner, m *committedVoter) {
 			defer wg.Done()
 			sig, signErr := v.Sign(ctx, msg, a.fipsCtx)
 			if signErr != nil || len(sig) == 0 {
 				return
 			}
-			leafIdx, ok := a.leafIndices[v.ValidatorID()]
-			if !ok {
-				return
-			}
-			proof, proofErr := a.validatorSet.InclusionProof(leafIdx)
-			if proofErr != nil {
-				return
-			}
 			results[idx] = voteRes{
 				ok: true,
 				rec: quasar.QuorumSignerRecord{
-					ValidatorID:  v.ValidatorID(),
-					PublicKey:    v.PublicKey(),
-					VotingWeight: v.Weight(),
-					Scheme:       v.Scheme(),
-					ParamSetID:   uint8(v.Scheme()),
-					KeyVersion:   v.KeyVersion(),
-					MerklePath:   proof,
+					ValidatorID:  m.validatorID,
+					PublicKey:    m.pubBytes,
+					VotingWeight: m.weight,
+					Scheme:       quasar.QuorumSchemeID(m.paramSetID),
+					ParamSetID:   m.paramSetID,
+					KeyVersion:   m.keyVersion,
+					MerklePath:   m.proof,
 					Signature:    sig,
 				},
 			}
-		}(i, voter)
+		}(i, voter, meta)
 	}
 	wg.Wait()
 
-	var (
-		records     []quasar.QuorumSignerRecord
-		totalWeight uint64
-	)
+	records := make([]quasar.QuorumSignerRecord, 0, len(a.voters))
+	var totalWeight uint64
 	for _, r := range results {
 		if !r.ok {
 			continue
@@ -725,20 +789,29 @@ func (a *Authority) certify(ctx context.Context, lease ha.Lease, qcType uint8) (
 		Domain:           a.domain,
 		Profile:          a.profile,
 		Lease:            lease,
-		ValidatorSetRoot: a.validatorSet.Root(),
+		ValidatorSetRoot: a.validatorRoot,
 		FinalityDigest:   finalityDigest,
 		Cert:             cert,
 	}
-	if err := a.VerifyLeaseCert(lc); err != nil {
+	if err := a.verifyLeaseCert(lc, msg, wantHashValid{hash: valHash, ok: true}); err != nil {
 		return nil, err
 	}
 	return lc, nil
+}
+
+type wantHashValid struct {
+	hash [32]byte
+	ok   bool
 }
 
 // VerifyLeaseCert performs complete fail-closed cryptographic verification of a
 // LeaseCertificate against this Authority's domain, profile, validator set root,
 // MinThreshold floor, Merkle inclusion proofs, and FIPS 204 ML-DSA-65 signatures.
 func (a *Authority) VerifyLeaseCert(lc *LeaseCertificate) error {
+	return a.verifyLeaseCert(lc, nil, wantHashValid{})
+}
+
+func (a *Authority) verifyLeaseCert(lc *LeaseCertificate, precomputedMsg []byte, preHash wantHashValid) error {
 	if lc == nil || lc.Cert == nil {
 		return fmt.Errorf("%w: nil lease certificate", ErrCertInvalid)
 	}
@@ -749,21 +822,201 @@ func (a *Authority) VerifyLeaseCert(lc *LeaseCertificate) error {
 		return fmt.Errorf("%w: profile mismatch got %q (%s) want %q (%s)",
 			ErrCertInvalid, lc.Profile.Name, lc.Profile.Model, a.profile.Name, a.profile.Model)
 	}
-	if lc.Cert.ValidatorSetRoot != a.validatorSet.Root() {
+	cert := lc.Cert
+	if cert.ValidatorSetRoot != a.validatorRoot {
 		return fmt.Errorf("%w: validator set root mismatch", ErrCertInvalid)
 	}
-	if lc.Cert.Epoch != a.setEpoch {
-		return fmt.Errorf("%w: validator set epoch %d != %d", ErrCertInvalid, lc.Cert.Epoch, a.setEpoch)
+	if cert.Epoch != a.setEpoch {
+		return fmt.Errorf("%w: validator set epoch %d != %d", ErrCertInvalid, cert.Epoch, a.setEpoch)
 	}
-	wantHash := LeaseValueHash(lc.Domain, lc.Profile, lc.Lease)
-	if lc.Cert.ValueHash != wantHash {
+	if cert.ChainID != a.chainID {
+		return fmt.Errorf("%w: chain ID mismatch got %#x want %#x", ErrCertInvalid, cert.ChainID, a.chainID)
+	}
+	wantHash := preHash.hash
+	if !preHash.ok {
+		wantHash = LeaseValueHash(lc.Domain, lc.Profile, lc.Lease)
+	}
+	if cert.ValueHash != wantHash {
 		return fmt.Errorf("%w: value hash does not match claimed lease", ErrCertInvalid)
 	}
-	env := a.baseEnvelope(lc.Cert.Height, lc.Cert.Round, lc.Cert.QCType, wantHash)
-	if err := lc.Cert.Verify(env, a.verifierConfig()); err != nil {
-		return fmt.Errorf("%w: %v", ErrCertInvalid, err)
+	env := a.baseEnvelope(cert.Height, cert.Round, cert.QCType, wantHash)
+	if env.ProofBackend != cert.ProofBackendID() {
+		return fmt.Errorf("%w: proof backend mismatch", ErrCertInvalid)
+	}
+	if cert.Version != quasar.QuorumCertVersion {
+		return fmt.Errorf("%w: cert version %d != %d", ErrCertInvalid, cert.Version, quasar.QuorumCertVersion)
+	}
+	if a.minThreshold == 0 || cert.QuorumThreshold < a.minThreshold {
+		return fmt.Errorf("%w: quorum threshold %d < floor %d", ErrCertInvalid, cert.QuorumThreshold, a.minThreshold)
+	}
+	if cert.SignerCount == 0 || uint32(len(cert.Signers)) != cert.SignerCount {
+		return fmt.Errorf("%w: signer count mismatch records=%d count=%d", ErrCertInvalid, len(cert.Signers), cert.SignerCount)
+	}
+
+	msg := precomputedMsg
+	if msg == nil {
+		var err error
+		msg, err = quasar.QuorumMessageForCert(env, cert)
+		if err != nil {
+			return fmt.Errorf("%w: %v", ErrCertInvalid, err)
+		}
+	}
+
+	// Verify signer commitment (SP 800-185 TupleHash256) before signature checks.
+	if computeSignerCommitment(cert) != cert.SignerCommitment {
+		return fmt.Errorf("%w: %v", ErrCertInvalid, quasar.ErrQCSignerCommitment)
+	}
+
+	var (
+		total    uint64
+		prev     [32]byte
+		havePrev bool
+	)
+	for i := range cert.Signers {
+		rec := &cert.Signers[i]
+		if havePrev && bytes.Compare(prev[:], rec.ValidatorID[:]) >= 0 {
+			return fmt.Errorf("%w: %v: record %d", ErrCertInvalid, quasar.ErrQCNotStrictlyIncreasing, i)
+		}
+		prev = rec.ValidatorID
+		havePrev = true
+
+		if rec.Scheme != quasar.QuorumSchemeMLDSA65 || rec.ParamSetID != uint8(rec.Scheme) {
+			return fmt.Errorf("%w: disallowed scheme or param set at record %d", ErrCertInvalid, i)
+		}
+
+		// Check against the Authority's committed validator set and canonical
+		// Merkle inclusion proof, then verify the real FIPS 204 ML-DSA-65
+		// signature using the pre-unpacked public key.
+		cv := a.committedVoters[rec.ValidatorID]
+		if cv == nil || cv.pubKey == nil ||
+			rec.VotingWeight != cv.weight ||
+			rec.KeyVersion != cv.keyVersion ||
+			rec.ParamSetID != cv.paramSetID ||
+			!bytes.Equal(rec.PublicKey, cv.pubBytes) ||
+			!weightedInclusionProofEqual(rec.MerklePath, cv.proof) {
+			return fmt.Errorf("%w: %v: record %d", ErrCertInvalid, quasar.ErrQCMerkleInclusion, i)
+		}
+		if !cv.pubKey.VerifySignatureCtx(msg, rec.Signature, a.fipsCtx) {
+			return fmt.Errorf("%w: %v: record %d", ErrCertInvalid, quasar.ErrQCSigInvalid, i)
+		}
+		if total+rec.VotingWeight < total {
+			return fmt.Errorf("%w: %v", ErrCertInvalid, quasar.ErrQCWeightOverflow)
+		}
+		total += rec.VotingWeight
+	}
+
+	if total < cert.QuorumThreshold {
+		return fmt.Errorf("%w: %v: have %d need %d", ErrCertInvalid, quasar.ErrQCBelowThreshold, total, cert.QuorumThreshold)
+	}
+	if total != cert.AggregateWeight {
+		return fmt.Errorf("%w: %v: recomputed %d claimed %d", ErrCertInvalid, quasar.ErrQCAggregateWeight, total, cert.AggregateWeight)
 	}
 	return nil
+}
+
+func weightedInclusionProofEqual(a, b *quasar.WeightedInclusionProof) bool {
+	if a == b {
+		return a != nil
+	}
+	if a == nil || b == nil || a.LeafIndex != b.LeafIndex || a.LeafCount != b.LeafCount || len(a.Steps) != len(b.Steps) {
+		return false
+	}
+	for i := range a.Steps {
+		if a.Steps[i] != b.Steps[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// computeSignerCommitment computes the exact SP 800-185 TupleHash256 signer
+// commitment defined by quasar.WeightedQuorumCert (customization
+// "QUASAR-WQC-SIGNERS-V1", protocol tag "Quasar/WQC/Signers") without
+// intermediate per-part heap allocations.
+func computeSignerCommitment(c *quasar.WeightedQuorumCert) [48]byte {
+	const (
+		customization = "QUASAR-WQC-SIGNERS-V1"
+		protocolTag   = "Quasar/WQC/Signers"
+	)
+
+	var stackBuf [512]byte
+	buf := stackBuf[:0]
+	appendEncoded := func(p []byte) {
+		buf = appendLeftEncodeSP800185(buf, uint64(len(p))*8)
+		buf = append(buf, p...)
+	}
+
+	var u16 [2]byte
+	var u32 [4]byte
+	var u64 [8]byte
+
+	appendEncoded([]byte(protocolTag))
+	binary.BigEndian.PutUint16(u16[:], c.Version)
+	appendEncoded(u16[:])
+	binary.BigEndian.PutUint32(u32[:], c.ChainID)
+	appendEncoded(u32[:])
+	binary.BigEndian.PutUint64(u64[:], c.Epoch)
+	appendEncoded(u64[:])
+	binary.BigEndian.PutUint64(u64[:], c.Height)
+	appendEncoded(u64[:])
+	binary.BigEndian.PutUint32(u32[:], c.Round)
+	appendEncoded(u32[:])
+	appendEncoded(c.ValueHash[:])
+	var qcType [1]byte
+	qcType[0] = c.QCType
+	appendEncoded(qcType[:])
+	appendEncoded(c.ValidatorSetRoot[:])
+	binary.BigEndian.PutUint64(u64[:], c.QuorumThreshold)
+	appendEncoded(u64[:])
+	binary.BigEndian.PutUint32(u32[:], c.SignerCount)
+	appendEncoded(u32[:])
+
+	for i := range c.Signers {
+		var leafIdx, leafCount uint32
+		if p := c.Signers[i].MerklePath; p != nil {
+			leafIdx, leafCount = p.LeafIndex, p.LeafCount
+		}
+		appendEncoded(c.Signers[i].ValidatorID[:])
+		binary.BigEndian.PutUint32(u32[:], leafIdx)
+		appendEncoded(u32[:])
+		binary.BigEndian.PutUint32(u32[:], leafCount)
+		appendEncoded(u32[:])
+	}
+	buf = appendRightEncodeSP800185(buf, 48*8)
+
+	h := sha3.NewCSHAKE256([]byte("TupleHash"), []byte(customization))
+	_, _ = h.Write(buf)
+	var out [48]byte
+	_, _ = h.Read(out[:])
+	return out
+}
+
+func appendLeftEncodeSP800185(dst []byte, x uint64) []byte {
+	if x == 0 {
+		return append(dst, 0x01, 0x00)
+	}
+	var b [8]byte
+	binary.BigEndian.PutUint64(b[:], x)
+	i := 0
+	for i < 7 && b[i] == 0 {
+		i++
+	}
+	dst = append(dst, byte(8-i))
+	return append(dst, b[i:]...)
+}
+
+func appendRightEncodeSP800185(dst []byte, x uint64) []byte {
+	if x == 0 {
+		return append(dst, 0x00, 0x01)
+	}
+	var b [8]byte
+	binary.BigEndian.PutUint64(b[:], x)
+	i := 0
+	for i < 7 && b[i] == 0 {
+		i++
+	}
+	dst = append(dst, b[i:]...)
+	return append(dst, byte(8-i))
 }
 
 // VerifyBoundLeaseGrant performs VerifyLeaseCert AND additionally enforces that:
