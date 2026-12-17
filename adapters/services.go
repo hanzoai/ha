@@ -7,7 +7,9 @@ package adapters
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"math"
 	"sync"
 	"time"
 
@@ -16,16 +18,33 @@ import (
 	"hanzo.ai/ha/quasarha"
 )
 
+var (
+	// ErrDatastoreReplicationLag indicates a Datastore replica is unhealthy or
+	// its replication lag exceeds the allowed promotion threshold (fail-closed).
+	ErrDatastoreReplicationLag = errors.New("adapters/datastore: replication lag exceeds promotion threshold or replica unhealthy (fail-closed)")
+	// ErrDatastoreFenceHookRequired indicates PromoteWriter/VerifyPromotionReady/DemoteWriter
+	// was invoked without a configured DatastoreFenceHook (fail-closed).
+	ErrDatastoreFenceHookRequired = errors.New("adapters/datastore: fence hook required for replication gate and readonly fencing (fail-closed)")
+	// ErrDatastoreFenceFailed indicates Datastore epoch-fence advancement or
+	// read-only toggle failed (fail-closed).
+	ErrDatastoreFenceFailed = errors.New("adapters/datastore: writer fencing failed (fail-closed)")
+)
+
 // ============================================================================
 // Hanzo S3 (Object Storage) Coordinator
 // ============================================================================
 
 // S3Coordinator coordinates Hanzo S3 master/filer writer leases, metadata
-// mutation epoch fencing, and advisory erasure-set placement preferences.
+// mutation epoch fencing, fail-closed quorum-loss demotion, and advisory
+// erasure-set placement preferences.
 type S3Coordinator struct {
 	elector *lease.Elector
 	auth    *quasarha.Authority
 	fence   *ha.EpochFence
+
+	mu       sync.Mutex
+	active   bool
+	onDemote func()
 }
 
 // NewS3Coordinator creates a Hanzo S3 master/filer coordinator.
@@ -40,23 +59,73 @@ func NewS3Coordinator(elector *lease.Elector, auth *quasarha.Authority) (*S3Coor
 	}, nil
 }
 
-// AcquireFilerLease acquires the fenced single-writer lease for S3 filer/master metadata.
+// WithDemoteHook registers an optional callback invoked synchronously whenever
+// DemoteOnQuorumLoss revokes local S3 master/filer write authority.
+func (s *S3Coordinator) WithDemoteHook(fn func()) *S3Coordinator {
+	s.mu.Lock()
+	s.onDemote = fn
+	s.mu.Unlock()
+	return s
+}
+
+// AcquireFilerLease acquires the fenced single-writer lease for S3 filer/master
+// metadata. On quorum or lease loss, it fails closed via DemoteOnQuorumLoss.
 func (s *S3Coordinator) AcquireFilerLease(ctx context.Context) (ha.Lease, error) {
 	l, err := s.elector.Acquire(ctx, s.elector.Key())
 	if err != nil {
+		s.DemoteOnQuorumLoss()
 		return ha.Lease{}, err
 	}
 	if err := s.fence.Admit(l); err != nil {
+		s.DemoteOnQuorumLoss()
 		return ha.Lease{}, err
 	}
+	s.mu.Lock()
+	s.active = true
+	s.mu.Unlock()
 	return l, nil
 }
 
-// VerifyMetadataWrite enforces monotonic epoch fencing (and optional Quasar cert)
-// on S3 bucket/object metadata mutations.
+// DemoteOnQuorumLoss immediately revokes local S3 write authorization and
+// triggers any registered demote hook so a partitioned S3 master fails closed.
+// Returns true if write authority transitioned from active to demoted.
+func (s *S3Coordinator) DemoteOnQuorumLoss() bool {
+	s.mu.Lock()
+	wasActive := s.active
+	s.active = false
+	hook := s.onDemote
+	s.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+	return wasActive
+}
+
+// IsWriteAuthorized reports whether this S3 node currently holds admitted
+// single-writer authority.
+func (s *S3Coordinator) IsWriteAuthorized() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.active
+}
+
+// CurrentEpoch returns the highest monotonically admitted S3 writer epoch, or 0
+// if no lease has been admitted yet.
+func (s *S3Coordinator) CurrentEpoch() uint64 {
+	if l, ok := s.fence.HighWater(s.elector.Key()); ok {
+		return uint64(l.Round)
+	}
+	return 0
+}
+
+// VerifyMetadataWrite enforces monotonic epoch fencing (and Quasar cert bound
+// to DomainDataS3 when configured) on S3 bucket/object metadata mutations.
 func (s *S3Coordinator) VerifyMetadataWrite(wl lease.WriterLease) error {
 	if s.auth != nil {
-		if err := s.auth.VerifyLeaseCert(wl.QuasarCert); err != nil {
+		if s.auth.Domain() != quasarha.DomainDataS3 {
+			return fmt.Errorf("%w: non-S3 certificate authority", quasarha.ErrCertInvalid)
+		}
+		if err := s.auth.VerifyBoundLeaseGrant(wl.QuasarCert, wl.ToHaLease()); err != nil {
 			return err
 		}
 	}
@@ -73,12 +142,36 @@ func (s *S3Coordinator) ErasurePlacement(bucket string, nodes []ha.Member, strip
 // Hanzo Datastore Coordinator
 // ============================================================================
 
-// DatastoreCoordinator coordinates Hanzo Datastore shard leader leases, DDL
+// DatastoreReplicationStatus captures live replication lag and health telemetry
+// for a Hanzo Datastore replica prior to single-writer promotion.
+type DatastoreReplicationStatus struct {
+	ReplicaID  string  `json:"replica_id"`
+	LagSeconds float64 `json:"lag_seconds"`
+	QueueSize  int64   `json:"queue_size"`
+	Healthy    bool    `json:"healthy"`
+	ReadOnly   bool    `json:"read_only"`
+}
+
+// DatastoreFenceHook bridges DatastoreCoordinator onto the underlying Datastore
+// engine's monotonic epoch fence, read-only switch, and replication telemetry.
+type DatastoreFenceHook interface {
+	AdvanceFence(ctx context.Context, service string, epoch uint64, owner string) error
+	SetReadOnly(ctx context.Context, readOnly bool) error
+	ReplicationStatus(ctx context.Context) (DatastoreReplicationStatus, error)
+}
+
+// DatastoreCoordinator coordinates Hanzo Datastore shard leader leases,
+// replication-lag gated writer promotion, fail-closed read-only fencing, DDL
 // mutation epoch fencing, and advisory shard-replica placement preferences.
 type DatastoreCoordinator struct {
 	elector *lease.Elector
 	auth    *quasarha.Authority
 	fence   *ha.EpochFence
+
+	opMu   sync.Mutex
+	mu     sync.Mutex
+	hook   DatastoreFenceHook
+	active bool
 }
 
 // NewDatastoreCoordinator constructs a Hanzo Datastore shard/DDL coordinator.
@@ -93,22 +186,161 @@ func NewDatastoreCoordinator(elector *lease.Elector, auth *quasarha.Authority) (
 	}, nil
 }
 
+// WithFenceHook attaches the DatastoreFenceHook required for replication-lag
+// gating, monotonic fence advancement, and fail-closed read-only fencing.
+func (d *DatastoreCoordinator) WithFenceHook(hook DatastoreFenceHook) *DatastoreCoordinator {
+	d.mu.Lock()
+	d.hook = hook
+	d.mu.Unlock()
+	return d
+}
+
+func (d *DatastoreCoordinator) getHook() DatastoreFenceHook {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.hook
+}
+
+// CurrentEpoch returns the highest monotonically admitted Datastore writer
+// epoch, or 0 if no lease has been admitted yet.
+func (d *DatastoreCoordinator) CurrentEpoch() uint64 {
+	if l, ok := d.fence.HighWater(d.elector.Key()); ok {
+		return uint64(l.Round)
+	}
+	return 0
+}
+
+// IsWriteAuthorized reports whether this Datastore node currently holds
+// promoted, fenced write authority.
+func (d *DatastoreCoordinator) IsWriteAuthorized() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.active
+}
+
+// VerifyPromotionReady enforces the Datastore replication-lag and health gate
+// prior to writer promotion. Fails closed if the fence hook is missing, the
+// probe fails, the replica is unhealthy, or replication lag exceeds maxLagSeconds.
+func (d *DatastoreCoordinator) VerifyPromotionReady(ctx context.Context, maxLagSeconds float64) error {
+	hook := d.getHook()
+	if hook == nil {
+		return ErrDatastoreFenceHookRequired
+	}
+	if math.IsNaN(maxLagSeconds) || math.IsInf(maxLagSeconds, 0) || maxLagSeconds < 0 {
+		return fmt.Errorf("%w: invalid maxLagSeconds %v", lease.ErrInvalidConfig, maxLagSeconds)
+	}
+	st, err := hook.ReplicationStatus(ctx)
+	if err != nil {
+		return fmt.Errorf("%w: replication status probe failed: %v", ErrDatastoreReplicationLag, err)
+	}
+	if !st.Healthy {
+		return fmt.Errorf("%w: replica %q is unhealthy", ErrDatastoreReplicationLag, st.ReplicaID)
+	}
+	if math.IsNaN(st.LagSeconds) || math.IsInf(st.LagSeconds, 0) || st.LagSeconds < 0 {
+		return fmt.Errorf("%w: replica %q reported invalid lag %v", ErrDatastoreReplicationLag, st.ReplicaID, st.LagSeconds)
+	}
+	if st.LagSeconds > maxLagSeconds {
+		return fmt.Errorf("%w: replica %q lag %.3fs exceeds max %.3fs (queue=%d)",
+			ErrDatastoreReplicationLag, st.ReplicaID, st.LagSeconds, maxLagSeconds, st.QueueSize)
+	}
+	return nil
+}
+
+// PromoteWriter performs replication-gated, Quasar-fenced Datastore writer
+// promotion:
+//  1. Verifies replication lag <= maxLagSeconds and replica health (fail-closed).
+//  2. Acquires the Quasar-certified writer lease via Elector.
+//  3. Advances the monotonic epoch fence on the engine and in-memory EpochFence.
+//  4. Disables read-only mode (SetReadOnly(false)) ONLY after lease + fence succeed.
+//
+// On lease/quorum loss or any fencing failure, PromoteWriter fails closed by
+// calling DemoteWriter (SetReadOnly(true)).
+func (d *DatastoreCoordinator) PromoteWriter(ctx context.Context, maxLagSeconds float64) (ha.Lease, error) {
+	d.opMu.Lock()
+	defer d.opMu.Unlock()
+
+	if err := d.VerifyPromotionReady(ctx, maxLagSeconds); err != nil {
+		return ha.Lease{}, err
+	}
+	hook := d.getHook()
+	if hook == nil {
+		return ha.Lease{}, ErrDatastoreFenceHookRequired
+	}
+
+	l, err := d.elector.Acquire(ctx, d.elector.Key())
+	if err != nil {
+		_ = d.demoteLocked(ctx)
+		return ha.Lease{}, err
+	}
+	if err := d.fence.Validate(l); err != nil {
+		_ = d.demoteLocked(ctx)
+		return ha.Lease{}, err
+	}
+	if err := hook.AdvanceFence(ctx, d.elector.Key(), uint64(l.Round), l.Owner.ID); err != nil {
+		_ = d.demoteLocked(ctx)
+		return ha.Lease{}, fmt.Errorf("%w: advance fence epoch %d: %v", ErrDatastoreFenceFailed, l.Round, err)
+	}
+	if err := d.fence.Admit(l); err != nil {
+		_ = d.demoteLocked(ctx)
+		return ha.Lease{}, err
+	}
+	if err := hook.SetReadOnly(ctx, false); err != nil {
+		_ = d.demoteLocked(ctx)
+		return ha.Lease{}, fmt.Errorf("%w: enable writes: %v", ErrDatastoreFenceFailed, err)
+	}
+	d.mu.Lock()
+	d.active = true
+	d.mu.Unlock()
+	return l, nil
+}
+
+// DemoteWriter enforces fail-closed read-only fencing on this Datastore node.
+func (d *DatastoreCoordinator) DemoteWriter(ctx context.Context) error {
+	d.opMu.Lock()
+	defer d.opMu.Unlock()
+	return d.demoteLocked(ctx)
+}
+
+func (d *DatastoreCoordinator) demoteLocked(ctx context.Context) error {
+	d.mu.Lock()
+	d.active = false
+	hook := d.hook
+	d.mu.Unlock()
+	if hook == nil {
+		return ErrDatastoreFenceHookRequired
+	}
+	if err := hook.SetReadOnly(ctx, true); err != nil {
+		return fmt.Errorf("%w: set read-only: %v", ErrDatastoreFenceFailed, err)
+	}
+	return nil
+}
+
 // AcquireShardLeader acquires the fenced shard leader lease for DDL/merges.
 func (d *DatastoreCoordinator) AcquireShardLeader(ctx context.Context) (ha.Lease, error) {
 	l, err := d.elector.Acquire(ctx, d.elector.Key())
 	if err != nil {
+		if d.getHook() != nil {
+			_ = d.DemoteWriter(ctx)
+		}
 		return ha.Lease{}, err
 	}
 	if err := d.fence.Admit(l); err != nil {
+		if d.getHook() != nil {
+			_ = d.DemoteWriter(ctx)
+		}
 		return ha.Lease{}, err
 	}
 	return l, nil
 }
 
-// FenceDDL validates a DDL/schema mutation against the monotonic epoch fence.
+// FenceDDL validates a DDL/schema mutation against the monotonic epoch fence
+// and Quasar PQ certificate (bound to DomainDataDatastore when configured).
 func (d *DatastoreCoordinator) FenceDDL(wl lease.WriterLease) error {
 	if d.auth != nil {
-		if err := d.auth.VerifyLeaseCert(wl.QuasarCert); err != nil {
+		if d.auth.Domain() != quasarha.DomainDataDatastore {
+			return fmt.Errorf("%w: non-Datastore certificate authority", quasarha.ErrCertInvalid)
+		}
+		if err := d.auth.VerifyBoundLeaseGrant(wl.QuasarCert, wl.ToHaLease()); err != nil {
 			return err
 		}
 	}
