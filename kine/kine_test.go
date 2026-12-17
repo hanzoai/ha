@@ -7,6 +7,7 @@ package kine
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"sync"
@@ -241,5 +242,94 @@ func TestKineStoreGetRotatesPastStalledEndpoint(t *testing.T) {
 	}
 	if len(dialed) != 2 {
 		t.Fatalf("expected sticky client reuse without additional dials, got %v", dialed)
+	}
+}
+
+func TestPQTLSConfigPinningAndImmutability(t *testing.T) {
+	// nil base produces valid PQ-pinned TLS 1.3 config.
+	nilPinned := PQTLSConfig(nil)
+	if nilPinned == nil {
+		t.Fatal("PQTLSConfig(nil) returned nil")
+	}
+	if nilPinned.MinVersion != tls.VersionTLS13 {
+		t.Fatalf("MinVersion = %#x, want TLS 1.3 (%#x)", nilPinned.MinVersion, tls.VersionTLS13)
+	}
+	if len(nilPinned.CurvePreferences) != 1 || nilPinned.CurvePreferences[0] != tls.X25519MLKEM768 {
+		t.Fatalf("CurvePreferences = %v, want [%v]", nilPinned.CurvePreferences, tls.X25519MLKEM768)
+	}
+
+	// Non-nil base is cloned and upgraded without mutating caller's config.
+	base := &tls.Config{
+		ServerName:       "kine.hanzo.internal",
+		MinVersion:       tls.VersionTLS12,
+		CurvePreferences: []tls.CurveID{tls.X25519, tls.CurveP256},
+	}
+	pinned := PQTLSConfig(base)
+	if pinned.ServerName != "kine.hanzo.internal" {
+		t.Fatalf("ServerName = %q, want kine.hanzo.internal", pinned.ServerName)
+	}
+	if pinned.MinVersion != tls.VersionTLS13 {
+		t.Fatalf("MinVersion = %#x, want TLS 1.3 (%#x)", pinned.MinVersion, tls.VersionTLS13)
+	}
+	if len(pinned.CurvePreferences) != 1 || pinned.CurvePreferences[0] != tls.X25519MLKEM768 {
+		t.Fatalf("CurvePreferences = %v, want [%v]", pinned.CurvePreferences, tls.X25519MLKEM768)
+	}
+	if base.MinVersion != tls.VersionTLS12 || len(base.CurvePreferences) != 2 {
+		t.Fatalf("PQTLSConfig mutated caller's base config: min=%#x curves=%v", base.MinVersion, base.CurvePreferences)
+	}
+
+	// Store wraps cfg.TLSConfig with PQTLSConfig automatically.
+	st := NewStore(Config{
+		Endpoints: []string{"127.0.0.1:2379"},
+		TLSConfig: base,
+		RequirePQ: true,
+	})
+	defer st.Close()
+	gotTLS := st.TLSConfig()
+	if gotTLS == nil {
+		t.Fatal("Store.TLSConfig() returned nil")
+	}
+	if gotTLS.MinVersion != tls.VersionTLS13 || len(gotTLS.CurvePreferences) != 1 || gotTLS.CurvePreferences[0] != tls.X25519MLKEM768 {
+		t.Fatalf("Store TLSConfig not PQ-pinned: min=%#x curves=%v", gotTLS.MinVersion, gotTLS.CurvePreferences)
+	}
+}
+
+func TestKineStoreRequirePQFailsClosedWithoutTLSConfig(t *testing.T) {
+	st := NewStore(Config{
+		Endpoints: []string{"127.0.0.1:2379", "10.0.0.19:2379"},
+		RequirePQ: true,
+	})
+	defer st.Close()
+
+	ctx := context.Background()
+	wl := lease.WriterLease{
+		Key:   "/hanzo/ha/pg/writer",
+		Node:  "evo",
+		Addr:  "10.0.0.1:5432",
+		Epoch: 1,
+	}
+
+	if _, err := st.Get(ctx, wl.Key); !errors.Is(err, ErrPQConfigRequired) {
+		t.Fatalf("Get with RequirePQ and nil TLSConfig: got %v, want ErrPQConfigRequired", err)
+	}
+	if _, _, err := st.Create(ctx, wl.Key, wl); !errors.Is(err, ErrPQConfigRequired) {
+		t.Fatalf("Create with RequirePQ and nil TLSConfig: got %v, want ErrPQConfigRequired", err)
+	}
+	if _, _, err := st.CompareAndSwap(ctx, wl.Key, 1, wl); !errors.Is(err, ErrPQConfigRequired) {
+		t.Fatalf("CompareAndSwap with RequirePQ and nil TLSConfig: got %v, want ErrPQConfigRequired", err)
+	}
+
+	// Custom Dial override remains permitted even when RequirePQ is true and TLSConfig is nil.
+	fk := newFakeKineClient()
+	custom := NewStore(Config{
+		Endpoints: []string{"127.0.0.1:2379"},
+		RequirePQ: true,
+		Dial: func([]string, time.Duration) (KVClient, error) {
+			return fk, nil
+		},
+	})
+	defer custom.Close()
+	if rec, err := custom.Get(ctx, wl.Key); err != nil || rec.Exists {
+		t.Fatalf("custom Dial with RequirePQ failed: rec=%+v err=%v", rec, err)
 	}
 }

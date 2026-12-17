@@ -14,6 +14,7 @@ package kine
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -25,6 +26,25 @@ import (
 
 	"hanzo.ai/ha/lease"
 )
+
+// ErrPQConfigRequired is returned fail-closed when RequirePQ is enabled without
+// a TLSConfig (and without a custom Dial override), preventing silent fallback
+// to plaintext transport.
+var ErrPQConfigRequired = errors.New("kine: post-quantum TLS required (RequirePQ=true) but TLSConfig is nil (fail-closed)")
+
+// PQTLSConfig returns a cloned *tls.Config pinned strictly to TLS 1.3 with the
+// Go stdlib hybrid post-quantum key exchange curve X25519MLKEM768.
+func PQTLSConfig(base *tls.Config) *tls.Config {
+	var cfg *tls.Config
+	if base != nil {
+		cfg = base.Clone()
+	} else {
+		cfg = &tls.Config{}
+	}
+	cfg.MinVersion = tls.VersionTLS13
+	cfg.CurvePreferences = []tls.CurveID{tls.X25519MLKEM768}
+	return cfg
+}
 
 const (
 	defaultDialTimeout      = 1500 * time.Millisecond
@@ -46,6 +66,13 @@ type Config struct {
 	Endpoints   []string
 	DialTimeout time.Duration
 	RPCTimeout  time.Duration
+	// TLSConfig enables TLS for etcd v3 / kine gRPC connections. Whenever non-nil,
+	// NewStore wraps it with PQTLSConfig (TLS 1.3 + X25519MLKEM768).
+	TLSConfig *tls.Config
+	// RequirePQ enforces fail-closed post-quantum TLS transport: when true and
+	// TLSConfig is nil (and Dial is nil), Store refuses to dial plaintext and
+	// returns ErrPQConfigRequired.
+	RequirePQ bool
 	// Dial optionally overrides etcd v3 client creation (useful for tests or custom TLS).
 	Dial func(endpoints []string, dialTimeout time.Duration) (KVClient, error)
 }
@@ -58,6 +85,8 @@ type Store struct {
 	endpoints   []string
 	dialTimeout time.Duration
 	rpcTimeout  time.Duration
+	tlsConfig   *tls.Config
+	initErr     error
 	dialFn      func(endpoints []string, dialTimeout time.Duration) (KVClient, error)
 
 	mu     sync.Mutex
@@ -81,29 +110,59 @@ func NewStore(cfg Config) *Store {
 	if rpcTimeout <= 0 {
 		rpcTimeout = defaultRPCTimeout
 	}
+	var (
+		pqTLS   *tls.Config
+		initErr error
+	)
+	if cfg.TLSConfig != nil {
+		pqTLS = PQTLSConfig(cfg.TLSConfig)
+	}
 	dialFn := cfg.Dial
 	if dialFn == nil {
-		dialFn = func(endpoints []string, dt time.Duration) (KVClient, error) {
-			return clientv3.New(clientv3.Config{
-				Endpoints:            endpoints,
-				DialTimeout:          dt,
-				DialKeepAliveTime:    defaultKeepAliveTime,
-				DialKeepAliveTimeout: defaultKeepAliveTimeout,
-				PermitWithoutStream:  true,
-			})
+		if cfg.RequirePQ && pqTLS == nil {
+			initErr = ErrPQConfigRequired
+		} else {
+			dialFn = func(endpoints []string, dt time.Duration) (KVClient, error) {
+				var tlsCfg *tls.Config
+				if pqTLS != nil {
+					tlsCfg = pqTLS.Clone()
+				}
+				return clientv3.New(clientv3.Config{
+					Endpoints:            endpoints,
+					DialTimeout:          dt,
+					DialKeepAliveTime:    defaultKeepAliveTime,
+					DialKeepAliveTimeout: defaultKeepAliveTimeout,
+					PermitWithoutStream:  true,
+					TLS:                  tlsCfg,
+				})
+			}
 		}
 	}
 	return &Store{
 		endpoints:   clean,
 		dialTimeout: dialTimeout,
 		rpcTimeout:  rpcTimeout,
+		tlsConfig:   pqTLS,
+		initErr:     initErr,
 		dialFn:      dialFn,
 	}
+}
+
+// TLSConfig returns a clone of the PQ-pinned TLS configuration active on this
+// Store, or nil if no TLS configuration was supplied.
+func (s *Store) TLSConfig() *tls.Config {
+	if s.tlsConfig == nil {
+		return nil
+	}
+	return s.tlsConfig.Clone()
 }
 
 func (s *Store) getClient() (KVClient, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.initErr != nil {
+		return nil, s.initErr
+	}
 	if s.client != nil {
 		return s.client, nil
 	}
@@ -167,6 +226,9 @@ func (s *Store) Get(ctx context.Context, key string) (lease.Record, error) {
 		}
 		cli, cerr := s.getClient()
 		if cerr != nil {
+			if errors.Is(cerr, ErrPQConfigRequired) {
+				return lease.Record{}, cerr
+			}
 			err = cerr
 			s.rotateAndReset()
 			continue

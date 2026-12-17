@@ -29,6 +29,9 @@ var (
 	ErrKVNoHealthyMaster = errors.New("adapters/kv: no healthy Hanzo KV master available (fail-closed)")
 	// ErrKVReplicationUnsafe indicates min-replicas-to-write fencing posture is unmet.
 	ErrKVReplicationUnsafe = errors.New("adapters/kv: Hanzo KV min-replicas-to-write fencing requirement unmet")
+	// ErrLegacyConsensusForbidden is returned fail-closed when StrictQuasar is
+	// enabled and any legacy Redis Sentinel configuration or query hook is supplied.
+	ErrLegacyConsensusForbidden = errors.New("adapters/kv: legacy Sentinel consensus forbidden in StrictQuasar mode (fail-closed)")
 )
 
 // KVSentinelQueryFn queries one Hanzo KV Sentinel for masterName and returns "host:port" or "".
@@ -53,10 +56,13 @@ type KVMasterHandoffHook interface {
 //     Quasar consensus (lease.Store + quasarha.Authority + optional ledger.Ledger).
 //   - Legacy Sentinel mode: populate Sentinels + QuerySentinel + PingKV.
 type KVCoordinatorConfig struct {
-	ServiceKey         string
-	MasterName         string
-	Sentinels          []string
-	NativeQuasar       bool
+	ServiceKey   string
+	MasterName   string
+	Sentinels    []string
+	NativeQuasar bool
+	// StrictQuasar forbids any legacy Sentinel configuration (non-empty Sentinels
+	// or non-nil QuerySentinel) and fails closed with ErrLegacyConsensusForbidden.
+	StrictQuasar       bool
 	Candidates         []ha.Member
 	RoleCheckFn        func(addr string) (role string, ok bool)
 	Store              lease.Store
@@ -78,6 +84,7 @@ type KVCoordinator struct {
 	masterName   string
 	sentinels    []string
 	nativeQuasar bool
+	strictQuasar bool
 	candidates   []ha.Member
 	roleCheckFn  func(addr string) (role string, ok bool)
 	store        lease.Store
@@ -121,6 +128,16 @@ func NewKVCoordinator(cfg KVCoordinatorConfig) (*KVCoordinator, error) {
 			cleanSentinels = append(cleanSentinels, s)
 		}
 	}
+	if cfg.StrictQuasar {
+		if len(cfg.Sentinels) > 0 || len(cleanSentinels) > 0 || cfg.QuerySentinel != nil {
+			return nil, fmt.Errorf("%w: sentinels=%d query_sentinel=%t",
+				ErrLegacyConsensusForbidden, len(cfg.Sentinels), cfg.QuerySentinel != nil)
+		}
+		if cfg.Authority != nil && cfg.Authority.Domain() != quasarha.DomainDataKV {
+			return nil, fmt.Errorf("%w: non-KV certificate authority domain %q",
+				quasarha.ErrCertInvalid, cfg.Authority.Domain())
+		}
+	}
 	cleanCandidates := make([]ha.Member, 0, len(cfg.Candidates))
 	for _, m := range cfg.Candidates {
 		id := strings.TrimSpace(m.ID)
@@ -129,13 +146,14 @@ func NewKVCoordinator(cfg KVCoordinatorConfig) (*KVCoordinator, error) {
 			cleanCandidates = append(cleanCandidates, ha.Member{ID: id, Addr: addr})
 		}
 	}
-	native := cfg.NativeQuasar || (len(cleanSentinels) == 0 && (len(cleanCandidates) > 0 || cfg.RoleCheckFn != nil))
+	native := cfg.StrictQuasar || cfg.NativeQuasar || len(cleanSentinels) == 0
 
 	return &KVCoordinator{
 		key:          cfg.ServiceKey,
 		masterName:   masterName,
 		sentinels:    cleanSentinels,
 		nativeQuasar: native,
+		strictQuasar: cfg.StrictQuasar,
 		candidates:   cleanCandidates,
 		roleCheckFn:  cfg.RoleCheckFn,
 		store:        cfg.Store,
@@ -157,10 +175,19 @@ func (c *KVCoordinator) IsNativeQuasar() bool {
 	return c.nativeQuasar
 }
 
+// IsStrictQuasar reports whether legacy Sentinel consensus is strictly forbidden.
+func (c *KVCoordinator) IsStrictQuasar() bool {
+	return c.strictQuasar
+}
+
 // DiscoverSentinelMaster queries all configured Hanzo KV Sentinels concurrently
 // and returns the quorum-agreed master address that passes RESP PING -> +PONG.
-// Fails closed with ErrKVSentinelQuorumLost if Sentinel majority is not reached.
+// Fails closed with ErrKVSentinelQuorumLost if Sentinel majority is not reached,
+// or ErrLegacyConsensusForbidden when StrictQuasar is enabled.
 func (c *KVCoordinator) DiscoverSentinelMaster() (string, int, error) {
+	if c.strictQuasar {
+		return "", 0, ErrLegacyConsensusForbidden
+	}
 	if len(c.sentinels) == 0 || c.queryFn == nil || c.pingFn == nil {
 		return "", 0, ErrKVSentinelQuorumLost
 	}
@@ -500,6 +527,9 @@ func (c *KVCoordinator) isLiveMaster(addr string) bool {
 // high-water epoch fence (and Quasar PQ cert if configured).
 func (c *KVCoordinator) VerifyMasterEpoch(wl lease.WriterLease) error {
 	if c.authority != nil {
+		if c.authority.Domain() != quasarha.DomainDataKV {
+			return fmt.Errorf("%w: non-KV certificate authority", quasarha.ErrCertInvalid)
+		}
 		if err := c.authority.VerifyBoundLeaseGrant(wl.QuasarCert, wl.ToHaLease()); err != nil {
 			return err
 		}
