@@ -47,6 +47,11 @@ const (
 	DomainDataDatastore Domain = "data.datastore"
 	DomainDataBase      Domain = "data.base"
 	DomainChain         Domain = "chain"
+	DomainGit           Domain = "service.git"
+	DomainZT            Domain = "service.zt"
+	DomainPubSub        Domain = "data.pubsub"
+	DomainCD            Domain = "service.cd"
+	DomainBridge        Domain = "service.bridge"
 )
 
 // ChainID returns the unique domain-separated uint32 chain identifier bound
@@ -69,6 +74,16 @@ func (d Domain) ChainID() uint32 {
 		return 0x48410007
 	case DomainChain:
 		return 0x48410008
+	case DomainGit:
+		return 0x48410009
+	case DomainZT:
+		return 0x4841000A
+	case DomainPubSub:
+		return 0x4841000B
+	case DomainCD:
+		return 0x4841000C
+	case DomainBridge:
+		return 0x4841000D
 	default:
 		sum := sha256.Sum256([]byte("hanzo/ha/domain/v1:" + string(d)))
 		id := binary.BigEndian.Uint32(sum[:4])

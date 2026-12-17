@@ -93,6 +93,163 @@ func TestCanonicalDataPlanesRegistryAndDomainIsolation(t *testing.T) {
 	}
 }
 
+func TestCanonicalNetworkPlanesAllNineDistinctAndCrossDomainNoReplay(t *testing.T) {
+	ctx := context.Background()
+	planes := CanonicalNetworkPlanes()
+	if len(planes) != 9 {
+		t.Fatalf("expected 9 canonical network planes, got %d", len(planes))
+	}
+
+	want := []struct {
+		spec    DataPlaneSpec
+		chainID uint32
+	}{
+		{DataPlaneSpec{Name: "sql", Domain: quasarha.DomainDataSQL, LeaseKey: "/hanzo/ha/pg/writer", ZAPPort: 9651}, 0x48410003},
+		{DataPlaneSpec{Name: "kv", Domain: quasarha.DomainDataKV, LeaseKey: "/hanzo/ha/kv/master", ZAPPort: 9653}, 0x48410004},
+		{DataPlaneSpec{Name: "s3", Domain: quasarha.DomainDataS3, LeaseKey: "/hanzo/ha/s3/master", ZAPPort: 18901}, 0x48410005},
+		{DataPlaneSpec{Name: "datastore", Domain: quasarha.DomainDataDatastore, LeaseKey: "/hanzo/ha/datastore/writer", ZAPPort: 9996}, 0x48410006},
+		{DataPlaneSpec{Name: "pubsub", Domain: quasarha.DomainPubSub, LeaseKey: "/hanzo/ha/pubsub/leader", ZAPPort: 4222}, 0x4841000B},
+		{DataPlaneSpec{Name: "git", Domain: quasarha.DomainGit, LeaseKey: "/hanzo/ha/git/writer", ZAPPort: 3030}, 0x48410009},
+		{DataPlaneSpec{Name: "zt", Domain: quasarha.DomainZT, LeaseKey: "/hanzo/ha/zt/controller", ZAPPort: 1280}, 0x4841000A},
+		{DataPlaneSpec{Name: "cd", Domain: quasarha.DomainCD, LeaseKey: "/hanzo/ha/cd/controller", ZAPPort: 8081}, 0x4841000C},
+		{DataPlaneSpec{Name: "bridge", Domain: quasarha.DomainBridge, LeaseKey: "/hanzo/ha/bridge/writer", ZAPPort: 9658}, 0x4841000D},
+	}
+
+	seenChainIDs := make(map[uint32]string, len(planes))
+	seenKeys := make(map[string]string, len(planes))
+	seenPorts := make(map[int]string, len(planes))
+	seenDomains := make(map[quasarha.Domain]string, len(planes))
+
+	for i, w := range want {
+		got := planes[i]
+		if got != w.spec {
+			t.Fatalf("networkPlane[%d] = %+v, want %+v", i, got, w.spec)
+		}
+		cid := got.ChainID()
+		if cid != w.chainID {
+			t.Fatalf("plane %q ChainID = %#x, want %#x", got.Name, cid, w.chainID)
+		}
+		if prev, dup := seenChainIDs[cid]; dup {
+			t.Fatalf("ChainID collision %#x between %q and %q", cid, prev, got.Name)
+		}
+		seenChainIDs[cid] = got.Name
+
+		if prev, dup := seenKeys[got.LeaseKey]; dup {
+			t.Fatalf("LeaseKey collision %q between %q and %q", got.LeaseKey, prev, got.Name)
+		}
+		seenKeys[got.LeaseKey] = got.Name
+
+		if prev, dup := seenPorts[got.ZAPPort]; dup {
+			t.Fatalf("ZAPPort collision %d between %q and %q", got.ZAPPort, prev, got.Name)
+		}
+		seenPorts[got.ZAPPort] = got.Name
+
+		if prev, dup := seenDomains[got.Domain]; dup {
+			t.Fatalf("Domain collision %q between %q and %q", got.Domain, prev, got.Name)
+		}
+		seenDomains[got.Domain] = got.Name
+
+		byName, ok := NetworkPlaneByName("  " + got.Name + " ")
+		if !ok || byName != w.spec {
+			t.Fatalf("NetworkPlaneByName(%q) = (%+v, %t), want (%+v, true)", got.Name, byName, ok, w.spec)
+		}
+		byDom, ok := NetworkPlaneByDomain(got.Domain)
+		if !ok || byDom != w.spec {
+			t.Fatalf("NetworkPlaneByDomain(%q) = (%+v, %t), want (%+v, true)", got.Domain, byDom, ok, w.spec)
+		}
+	}
+
+	// Backward compatibility: DataPlaneByName remains scoped to the 4 core data planes.
+	for _, nonCore := range []string{"pubsub", "git", "zt", "cd", "bridge"} {
+		if _, ok := DataPlaneByName(nonCore); ok {
+			t.Fatalf("DataPlaneByName(%q) unexpectedly matched non-core plane", nonCore)
+		}
+	}
+
+	// Verify defensive copy immutability.
+	planes[4].Name = "mutated"
+	if again, ok := NetworkPlaneByName("pubsub"); !ok || again.Name != "pubsub" {
+		t.Fatalf("CanonicalNetworkPlanes returned mutable internal slice: %+v", again)
+	}
+
+	// Shared Quasar ML-DSA-65 voter set across all 9 network planes on one QuorumStore:
+	// certify all 9 planes concurrently under -race and verify full 9x9 cross-domain non-replay.
+	_, signers := buildSharedVoterSet(t, topology.ProfileCFT3)
+	qs, err := lease.NewQuorumStore(topology.ProfileCFT3,
+		lease.NewMemoryStore("evo"),
+		lease.NewMemoryStore("dgx"),
+		lease.NewMemoryStore("van"),
+	)
+	if err != nil {
+		t.Fatalf("NewQuorumStore: %v", err)
+	}
+
+	freshPlanes := CanonicalNetworkPlanes()
+	auths := make(map[string]*quasarha.Authority, len(freshPlanes))
+	for _, p := range freshPlanes {
+		auth, err := quasarha.NewAuthority(quasarha.AuthorityConfig{
+			Domain:  p.Domain,
+			Profile: topology.ProfileCFT3,
+			Voters:  signers,
+		})
+		if err != nil {
+			t.Fatalf("NewAuthority(%s): %v", p.Name, err)
+		}
+		auths[p.Name] = auth
+	}
+
+	// Cross-domain wiring into NewElector must fail closed on new planes too.
+	gitSpec, _ := NetworkPlaneByName("git")
+	if _, err := gitSpec.NewElector(qs, ha.Member{ID: "evo", Addr: "10.0.0.1:3030"}, nil, auths["bridge"]); !errors.Is(err, quasarha.ErrCertInvalid) {
+		t.Fatalf("expected ErrCertInvalid on git elector with bridge authority, got %v", err)
+	}
+
+	var (
+		mu    sync.Mutex
+		certs = make(map[string]*quasarha.LeaseCertificate, len(freshPlanes))
+		wg    sync.WaitGroup
+	)
+	for _, p := range freshPlanes {
+		wg.Add(1)
+		go func(spec DataPlaneSpec) {
+			defer wg.Done()
+			self := ha.Member{ID: "evo", Addr: fmt.Sprintf("10.0.0.1:%d", spec.ZAPPort)}
+			el, err := spec.NewElector(qs, self, []ha.Member{self}, auths[spec.Name])
+			if err != nil {
+				t.Errorf("NewElector(%s): %v", spec.Name, err)
+				return
+			}
+			dec, err := el.Reconcile(ctx)
+			if err != nil || !dec.WriteAuthorized || dec.Lease.Epoch != 1 || dec.Lease.QuasarCert == nil {
+				t.Errorf("Reconcile(%s): dec=%+v err=%v", spec.Name, dec, err)
+				return
+			}
+			mu.Lock()
+			certs[spec.Name] = dec.Lease.QuasarCert
+			mu.Unlock()
+		}(p)
+	}
+	wg.Wait()
+
+	if len(certs) != len(freshPlanes) {
+		t.Fatalf("expected %d certified network plane leases, got %d", len(freshPlanes), len(certs))
+	}
+
+	// 9x9 matrix: every cert verifies ONLY under its own domain and FAILS CLOSED under all 8 other domains.
+	for _, src := range freshPlanes {
+		for _, dst := range freshPlanes {
+			err := auths[dst.Name].VerifyLeaseCert(certs[src.Name])
+			if src.Name == dst.Name {
+				if err != nil {
+					t.Fatalf("same-domain VerifyLeaseCert(%s) failed: %v", src.Name, err)
+				}
+			} else if !errors.Is(err, quasarha.ErrCertInvalid) {
+				t.Fatalf("cross-domain replay %s -> %s was NOT rejected: got %v", src.Name, dst.Name, err)
+			}
+		}
+	}
+}
+
 func TestUnifiedFourDataPlanesSharedQuasarAuthorityAndCrossDomainNoReplay(t *testing.T) {
 	ctx := context.Background()
 	_, signers := buildSharedVoterSet(t, topology.ProfileCFT3)
