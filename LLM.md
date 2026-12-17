@@ -1,6 +1,6 @@
 # LLM.md — Hanzo HA (`github.com/hanzoai/ha`)
 
-`github.com/hanzoai/ha` is the canonical **Hanzo HA v1** coordination repository backed by **native Lux Quasar post-quantum consensus** (`github.com/luxfi/consensus/protocol/quasar`), with **`hanzoai/kine`** retained as the Kubernetes compatibility adapter.
+`github.com/hanzoai/ha` is the canonical **Hanzo HA v1** coordination repository backed by **native Lux Quasar post-quantum consensus** (`lux.network/consensus/protocol/quasar`), with **`hanzoai/kine`** retained as the Kubernetes compatibility adapter.
 
 `LLM.md` is the canonical AI instruction file; `AGENTS.md`, `CLAUDE.md`, and `GEMINI.md` are local symlinks to `LLM.md` (gitignored per repo convention).
 
@@ -20,7 +20,7 @@
 ```
 ha (root, zero external deps)
   └── topology       (node admission, liveness, fault domains, CFT vs BFT profiles)
-        └── quasarha (github.com/luxfi/consensus/protocol/quasar ML-DSA-65 WeightedQuorumCert)
+        └── quasarha (lux.network/consensus/protocol/quasar ML-DSA-65 WeightedQuorumCert)
               └── lease    (QuorumStore, MemoryStore, Elector CAS + monotonic epochs + Quasar certs)
                     ├── ledger   (immutable hash-chained Quasar state ledger, StateRoot, Verify, StateAt)
                     ├── kine     (hanzoai/kine etcd v3 KV.Txn ModRevision CAS adapter)

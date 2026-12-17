@@ -5,7 +5,7 @@
 
 // Package ha is Hanzo HA v1 — Hanzo's unified high-availability coordination
 // module backed by native Lux Quasar post-quantum consensus
-// (github.com/luxfi/consensus/protocol/quasar), with hanzoai/kine retained as
+// (lux.network/consensus/protocol/quasar), with hanzoai/kine retained as
 // the Kubernetes compatibility adapter.
 //
 // Core architectural separation:

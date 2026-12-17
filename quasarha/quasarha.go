@@ -4,7 +4,7 @@
 // you may not use this file except in compliance with the License.
 
 // Package quasarha integrates native Lux Quasar post-quantum consensus
-// (github.com/luxfi/consensus/protocol/quasar) into Hanzo HA v1.
+// (lux.network/consensus/protocol/quasar) into Hanzo HA v1.
 //
 // Every lease grant, failover epoch transition, ingress route update, and
 // chain validator checkpoint is certified by a real FIPS 204 ML-DSA-65
@@ -28,9 +28,9 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/luxfi/consensus/config"
-	"github.com/luxfi/consensus/protocol/quasar"
-	"github.com/luxfi/crypto/mldsa"
+	"lux.network/consensus/config"
+	"lux.network/consensus/protocol/quasar"
+	"lux.network/crypto/mldsa"
 
 	"hanzo.ai/ha"
 	"hanzo.ai/ha/topology"

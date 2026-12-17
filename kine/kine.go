@@ -7,7 +7,7 @@
 // hanzoai/kine (etcd v3 gRPC KV.Txn ModRevision CAS backed by Quasar+ZAP).
 //
 // Canonical coordination lives in github.com/hanzoai/ha (backed by native Lux
-// Quasar consensus in github.com/luxfi/consensus/protocol/quasar). hanzoai/kine
+// Quasar consensus in lux.network/consensus/protocol/quasar). hanzoai/kine
 // is retained as the Kubernetes API compatibility adapter; this package bridges
 // kine's etcd v3 Txn CAS surface onto lease.Store cleanly.
 package kine
