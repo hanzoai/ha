@@ -52,7 +52,9 @@ func (s DataPlaneSpec) NewElector(
 	})
 }
 
-var canonicalDataPlanes = []DataPlaneSpec{
+const coreDataPlaneCount = 4
+
+var canonicalNetworkPlanes = []DataPlaneSpec{
 	{
 		Name:     "sql",
 		Domain:   quasarha.DomainDataSQL,
@@ -77,21 +79,83 @@ var canonicalDataPlanes = []DataPlaneSpec{
 		LeaseKey: "/hanzo/ha/datastore/writer",
 		ZAPPort:  9996,
 	},
+	{
+		Name:     "pubsub",
+		Domain:   quasarha.DomainPubSub,
+		LeaseKey: "/hanzo/ha/pubsub/leader",
+		ZAPPort:  4222,
+	},
+	{
+		Name:     "git",
+		Domain:   quasarha.DomainGit,
+		LeaseKey: "/hanzo/ha/git/writer",
+		ZAPPort:  3030,
+	},
+	{
+		Name:     "zt",
+		Domain:   quasarha.DomainZT,
+		LeaseKey: "/hanzo/ha/zt/controller",
+		ZAPPort:  1280,
+	},
+	{
+		Name:     "cd",
+		Domain:   quasarha.DomainCD,
+		LeaseKey: "/hanzo/ha/cd/controller",
+		ZAPPort:  8081,
+	},
+	{
+		Name:     "bridge",
+		Domain:   quasarha.DomainBridge,
+		LeaseKey: "/hanzo/ha/bridge/writer",
+		ZAPPort:  9658,
+	},
 }
 
 // CanonicalDataPlanes returns a fresh copy of the 4 canonical Hanzo data planes
 // (sql, kv, s3, datastore) unified on Quasar HA consensus and monotonic fencing.
 func CanonicalDataPlanes() []DataPlaneSpec {
-	out := make([]DataPlaneSpec, len(canonicalDataPlanes))
-	copy(out, canonicalDataPlanes)
+	out := make([]DataPlaneSpec, coreDataPlaneCount)
+	copy(out, canonicalNetworkPlanes[:coreDataPlaneCount])
 	return out
 }
 
 // DataPlaneByName looks up one of the 4 canonical data planes by name
 // ("sql", "kv", "s3", or "datastore").
 func DataPlaneByName(name string) (DataPlaneSpec, bool) {
+	return planeByName(canonicalNetworkPlanes[:coreDataPlaneCount], name)
+}
+
+// DataPlaneByDomain looks up one of the 4 canonical data planes by its
+// isolated quasarha.Domain.
+func DataPlaneByDomain(domain quasarha.Domain) (DataPlaneSpec, bool) {
+	return planeByDomain(canonicalNetworkPlanes[:coreDataPlaneCount], domain)
+}
+
+// CanonicalNetworkPlanes returns a fresh copy of all 9 unified Quasar HA
+// network planes (sql, kv, s3, datastore, pubsub, git, zt, cd, bridge) sharing
+// one unified Quasar consensus & monotonic fencing authority.
+func CanonicalNetworkPlanes() []DataPlaneSpec {
+	out := make([]DataPlaneSpec, len(canonicalNetworkPlanes))
+	copy(out, canonicalNetworkPlanes)
+	return out
+}
+
+// NetworkPlaneByName looks up any of the 9 canonical unified Quasar HA network
+// planes by name ("sql", "kv", "s3", "datastore", "pubsub", "git", "zt", "cd",
+// or "bridge").
+func NetworkPlaneByName(name string) (DataPlaneSpec, bool) {
+	return planeByName(canonicalNetworkPlanes, name)
+}
+
+// NetworkPlaneByDomain looks up any of the 9 canonical unified Quasar HA
+// network planes by its isolated quasarha.Domain.
+func NetworkPlaneByDomain(domain quasarha.Domain) (DataPlaneSpec, bool) {
+	return planeByDomain(canonicalNetworkPlanes, domain)
+}
+
+func planeByName(specs []DataPlaneSpec, name string) (DataPlaneSpec, bool) {
 	key := strings.ToLower(strings.TrimSpace(name))
-	for _, spec := range canonicalDataPlanes {
+	for _, spec := range specs {
 		if spec.Name == key {
 			return spec, true
 		}
@@ -99,10 +163,8 @@ func DataPlaneByName(name string) (DataPlaneSpec, bool) {
 	return DataPlaneSpec{}, false
 }
 
-// DataPlaneByDomain looks up one of the 4 canonical data planes by its
-// isolated quasarha.Domain.
-func DataPlaneByDomain(domain quasarha.Domain) (DataPlaneSpec, bool) {
-	for _, spec := range canonicalDataPlanes {
+func planeByDomain(specs []DataPlaneSpec, domain quasarha.Domain) (DataPlaneSpec, bool) {
+	for _, spec := range specs {
 		if spec.Domain == domain {
 			return spec, true
 		}

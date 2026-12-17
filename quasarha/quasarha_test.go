@@ -240,3 +240,42 @@ func TestNewVerifierPublicKeyOnlyAndVerifyBoundLeaseGrant(t *testing.T) {
 	}
 }
 
+func TestAllBuiltInDomainsDistinctChainIDs(t *testing.T) {
+	want := []struct {
+		domain  Domain
+		chainID uint32
+	}{
+		{DomainCloud, 0x48410001},
+		{DomainIngress, 0x48410002},
+		{DomainDataSQL, 0x48410003},
+		{DomainDataKV, 0x48410004},
+		{DomainDataS3, 0x48410005},
+		{DomainDataDatastore, 0x48410006},
+		{DomainDataBase, 0x48410007},
+		{DomainChain, 0x48410008},
+		{DomainGit, 0x48410009},
+		{DomainZT, 0x4841000A},
+		{DomainPubSub, 0x4841000B},
+		{DomainCD, 0x4841000C},
+		{DomainBridge, 0x4841000D},
+	}
+
+	seenIDs := make(map[uint32]Domain, len(want))
+	seenDomains := make(map[Domain]bool, len(want))
+	for _, tc := range want {
+		if seenDomains[tc.domain] {
+			t.Fatalf("duplicate domain constant %q", tc.domain)
+		}
+		seenDomains[tc.domain] = true
+
+		got := tc.domain.ChainID()
+		if got != tc.chainID {
+			t.Fatalf("Domain(%q).ChainID() = %#x, want %#x", tc.domain, got, tc.chainID)
+		}
+		if prev, dup := seenIDs[got]; dup {
+			t.Fatalf("ChainID collision %#x between %q and %q", got, prev, tc.domain)
+		}
+		seenIDs[got] = tc.domain
+	}
+}
+
