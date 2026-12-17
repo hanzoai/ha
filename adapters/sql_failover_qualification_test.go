@@ -22,7 +22,7 @@ import (
 	"hanzo.ai/ha/lease"
 	"hanzo.ai/ha/quasarha"
 	"hanzo.ai/ha/topology"
-	"github.com/luxfi/consensus/protocol/quasar"
+	"lux.network/consensus/protocol/quasar"
 )
 
 // simPGNode models one PostgreSQL 18 instance's read/write state, replication

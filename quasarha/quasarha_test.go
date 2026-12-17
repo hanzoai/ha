@@ -11,7 +11,7 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/luxfi/consensus/protocol/quasar"
+	"lux.network/consensus/protocol/quasar"
 
 	"hanzo.ai/ha"
 	"hanzo.ai/ha/topology"
