@@ -66,7 +66,13 @@ func Replicas(key string, members []Member, n int) []Member {
 		m Member
 		s uint64
 	}
-	all := make([]scored, len(members))
+	var stackScored [16]scored
+	var all []scored
+	if len(members) <= len(stackScored) {
+		all = stackScored[:len(members)]
+	} else {
+		all = make([]scored, len(members))
+	}
 	for i, m := range members {
 		all[i] = scored{m, weight(key, m.ID)}
 	}
@@ -94,10 +100,17 @@ func Replicas(key string, members []Member, n int) []Member {
 // SHA-256(key || 0x00 || memberID) as a big-endian uint64. The NUL separator
 // stops ("ab","c") and ("a","bc") from colliding.
 func weight(key, memberID string) uint64 {
-	h := sha256.New()
-	_, _ = h.Write([]byte(key))
-	_, _ = h.Write([]byte{0})
-	_, _ = h.Write([]byte(memberID))
-	sum := h.Sum(nil)
+	var stackBuf [128]byte
+	total := len(key) + 1 + len(memberID)
+	var buf []byte
+	if total <= len(stackBuf) {
+		buf = stackBuf[:0]
+	} else {
+		buf = make([]byte, 0, total)
+	}
+	buf = append(buf, key...)
+	buf = append(buf, 0)
+	buf = append(buf, memberID...)
+	sum := sha256.Sum256(buf)
 	return binary.BigEndian.Uint64(sum[:8])
 }

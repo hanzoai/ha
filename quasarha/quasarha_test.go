@@ -11,6 +11,8 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/luxfi/consensus/protocol/quasar"
+
 	"hanzo.ai/ha"
 	"hanzo.ai/ha/topology"
 )
@@ -277,5 +279,93 @@ func TestAllBuiltInDomainsDistinctChainIDs(t *testing.T) {
 		}
 		seenIDs[got] = tc.domain
 	}
+}
+
+func TestVerifyLeaseCertRejectsEveryTamperVector(t *testing.T) {
+	_, signers := makeLocalVoters(t, 4)
+	auth, err := NewAuthority(AuthorityConfig{
+		Domain:  DomainDataSQL,
+		Profile: topology.ProfileBFT4,
+		Voters:  signers,
+	})
+	if err != nil {
+		t.Fatalf("NewAuthority: %v", err)
+	}
+
+	lease := ha.Lease{Key: "/hanzo/ha/pg/writer", Owner: ha.Member{ID: "evo", Addr: "10.0.0.1:5432"}, Round: 1}
+	orig, err := auth.CertifyLease(context.Background(), lease)
+	if err != nil {
+		t.Fatalf("CertifyLease: %v", err)
+	}
+	if err := auth.VerifyLeaseCert(orig); err != nil {
+		t.Fatalf("VerifyLeaseCert(orig): %v", err)
+	}
+
+	cloneCert := func() *LeaseCertificate {
+		cp := *orig
+		c := *orig.Cert
+		c.Signers = append([]quasar.QuorumSignerRecord(nil), orig.Cert.Signers...)
+		for i := range c.Signers {
+			c.Signers[i].Signature = append([]byte(nil), c.Signers[i].Signature...)
+			c.Signers[i].PublicKey = append([]byte(nil), c.Signers[i].PublicKey...)
+			if c.Signers[i].MerklePath != nil {
+				mp := *c.Signers[i].MerklePath
+				mp.Steps = append([]quasar.WeightedProofStep(nil), mp.Steps...)
+				c.Signers[i].MerklePath = &mp
+			}
+		}
+		cp.Cert = &c
+		return &cp
+	}
+
+	t.Run("tampered signature", func(t *testing.T) {
+		bad := cloneCert()
+		bad.Cert.Signers[0].Signature[0] ^= 0xFF
+		if err := auth.VerifyLeaseCert(bad); !errors.Is(err, ErrCertInvalid) {
+			t.Fatalf("expected ErrCertInvalid, got %v", err)
+		}
+	})
+	t.Run("tampered merkle sibling", func(t *testing.T) {
+		bad := cloneCert()
+		bad.Cert.Signers[0].MerklePath.Steps[0].Sibling[0] ^= 0x01
+		if err := auth.VerifyLeaseCert(bad); !errors.Is(err, ErrCertInvalid) {
+			t.Fatalf("expected ErrCertInvalid, got %v", err)
+		}
+	})
+	t.Run("tampered public key", func(t *testing.T) {
+		bad := cloneCert()
+		bad.Cert.Signers[0].PublicKey[0] ^= 0x01
+		if err := auth.VerifyLeaseCert(bad); !errors.Is(err, ErrCertInvalid) {
+			t.Fatalf("expected ErrCertInvalid, got %v", err)
+		}
+	})
+	t.Run("tampered signer commitment", func(t *testing.T) {
+		bad := cloneCert()
+		bad.Cert.SignerCommitment[0] ^= 0x01
+		if err := auth.VerifyLeaseCert(bad); !errors.Is(err, ErrCertInvalid) {
+			t.Fatalf("expected ErrCertInvalid, got %v", err)
+		}
+	})
+	t.Run("tampered aggregate weight", func(t *testing.T) {
+		bad := cloneCert()
+		bad.Cert.AggregateWeight++
+		if err := auth.VerifyLeaseCert(bad); !errors.Is(err, ErrCertInvalid) {
+			t.Fatalf("expected ErrCertInvalid, got %v", err)
+		}
+	})
+	t.Run("tampered quorum threshold below floor", func(t *testing.T) {
+		bad := cloneCert()
+		bad.Cert.QuorumThreshold = 1
+		if err := auth.VerifyLeaseCert(bad); !errors.Is(err, ErrCertInvalid) {
+			t.Fatalf("expected ErrCertInvalid, got %v", err)
+		}
+	})
+	t.Run("unsorted signers", func(t *testing.T) {
+		bad := cloneCert()
+		bad.Cert.Signers[0], bad.Cert.Signers[1] = bad.Cert.Signers[1], bad.Cert.Signers[0]
+		if err := auth.VerifyLeaseCert(bad); !errors.Is(err, ErrCertInvalid) {
+			t.Fatalf("expected ErrCertInvalid, got %v", err)
+		}
+	})
 }
 

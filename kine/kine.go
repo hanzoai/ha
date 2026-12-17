@@ -19,9 +19,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unsafe"
 
 	clientv3 "go.etcd.io/etcd/client/v3"
 
@@ -368,6 +370,73 @@ func (s *Store) Get(ctx context.Context, key string) (lease.Record, error) {
 	}, nil
 }
 
+func isSimpleJSONString(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c < 0x20 || c == '"' || c == '\\' || c == '<' || c == '>' || c == '&' || c >= 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+// marshalWriterLease encodes a WriterLease to standard RFC 8259 JSON.
+// For the common plain-lease path (QuasarCert == nil with simple ASCII fields),
+// it encodes directly into a single pre-sized buffer without reflection;
+// certified leases or strings requiring JSON escaping fall back to encoding/json.
+func marshalWriterLease(l lease.WriterLease) ([]byte, error) {
+	if l.QuasarCert != nil ||
+		!isSimpleJSONString(l.Key) ||
+		!isSimpleJSONString(l.Node) ||
+		!isSimpleJSONString(l.Addr) ||
+		!isSimpleJSONString(l.FencingProofHash) ||
+		!isSimpleJSONString(l.Payload) ||
+		l.ExpiresAt.Year() < 0 || l.ExpiresAt.Year() > 9999 ||
+		l.UpdatedAt.Year() < 0 || l.UpdatedAt.Year() > 9999 {
+		return json.Marshal(l)
+	}
+	buf := make([]byte, 0, 192+len(l.Key)+len(l.Node)+len(l.Addr)+len(l.FencingProofHash)+len(l.Payload))
+	buf = append(buf, `{"key":"`...)
+	buf = append(buf, l.Key...)
+	buf = append(buf, `","node":"`...)
+	buf = append(buf, l.Node...)
+	buf = append(buf, `","addr":"`...)
+	buf = append(buf, l.Addr...)
+	buf = append(buf, `","epoch":`...)
+	buf = strconv.AppendUint(buf, l.Epoch, 10)
+	if l.TTLSec != 0 {
+		buf = append(buf, `,"ttl_seconds":`...)
+		buf = strconv.AppendInt(buf, int64(l.TTLSec), 10)
+	}
+	buf = append(buf, `,"expires_at":"`...)
+	buf = l.ExpiresAt.AppendFormat(buf, time.RFC3339Nano)
+	buf = append(buf, `","updated_at":"`...)
+	buf = l.UpdatedAt.AppendFormat(buf, time.RFC3339Nano)
+	buf = append(buf, '"')
+	if l.FencingProofHash != "" {
+		buf = append(buf, `,"fencing_proof_hash":"`...)
+		buf = append(buf, l.FencingProofHash...)
+		buf = append(buf, '"')
+	}
+	if l.Payload != "" {
+		buf = append(buf, `,"payload":"`...)
+		buf = append(buf, l.Payload...)
+		buf = append(buf, '"')
+	}
+	buf = append(buf, '}')
+	return buf, nil
+}
+
+// bytesToImmutableString converts a freshly allocated, never-mutated byte
+// slice into a string without copying (safe because clientv3.OpPut copies it
+// into []byte immediately and the caller drops payload).
+func bytesToImmutableString(b []byte) string {
+	if len(b) == 0 {
+		return ""
+	}
+	return unsafe.String(unsafe.SliceData(b), len(b))
+}
+
 // Create executes a kine-compatible create transaction:
 //
 //	If(ModRevision(key) == 0).Then(OpPut(key, json))
@@ -377,7 +446,7 @@ func (s *Store) Create(ctx context.Context, key string, next lease.WriterLease) 
 		return false, lease.Record{}, err
 	}
 	next.Key = key
-	payload, err := json.Marshal(next)
+	payload, err := marshalWriterLease(next)
 	if err != nil {
 		return false, lease.Record{}, err
 	}
@@ -385,7 +454,7 @@ func (s *Store) Create(ctx context.Context, key string, next lease.WriterLease) 
 	defer cancel()
 	resp, err := cli.Txn(rctx).
 		If(clientv3.Compare(clientv3.ModRevision(key), "=", 0)).
-		Then(clientv3.OpPut(key, string(payload))).
+		Then(clientv3.OpPut(key, bytesToImmutableString(payload))).
 		Commit()
 	if err != nil {
 		s.rotateAndReset()
@@ -414,7 +483,7 @@ func (s *Store) CompareAndSwap(ctx context.Context, key string, expectedModRev i
 		return false, lease.Record{}, err
 	}
 	next.Key = key
-	payload, err := json.Marshal(next)
+	payload, err := marshalWriterLease(next)
 	if err != nil {
 		return false, lease.Record{}, err
 	}
@@ -422,7 +491,7 @@ func (s *Store) CompareAndSwap(ctx context.Context, key string, expectedModRev i
 	defer cancel()
 	resp, err := cli.Txn(rctx).
 		If(clientv3.Compare(clientv3.ModRevision(key), "=", expectedModRev)).
-		Then(clientv3.OpPut(key, string(payload))).
+		Then(clientv3.OpPut(key, bytesToImmutableString(payload))).
 		Else(clientv3.OpGet(key)).
 		Commit()
 	if err != nil {
