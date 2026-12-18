@@ -447,6 +447,16 @@ func (s *Server) dispatchRequest(cc *clientConn, req Request) Response {
 	case OpExists, OpGet, OpGetACL, OpSimpleList, OpList,
 		OpFilteredList, OpFilteredListWithStatsAndData, OpMultiRead,
 		OpCheck, OpCheckNotExists, OpCheckStat:
+		rctx, rcancel := context.WithTimeout(s.ctx, 3*time.Second)
+		rerr := s.engine.EnsureLinearizableRead(rctx)
+		rcancel()
+		if rerr != nil {
+			code := ErrZConnectionLoss
+			if errors.Is(rerr, context.DeadlineExceeded) {
+				code = ErrZOperationTimeout
+			}
+			return Response{XID: req.XID, Zxid: s.engine.Tree().Zxid(), Err: code, Op: req.Op}
+		}
 		resp, _ := s.engine.Tree().ReadWithWatches(req, func(specs []WatchSpec) {
 			for _, ws := range specs {
 				switch ws.Kind {
@@ -545,6 +555,7 @@ func (s *Server) handleFourLetterWord(conn net.Conn, cmd string) {
 		fmt.Fprintf(&b, "zk_quasar_threshold\t%d\n", st.Threshold)
 		fmt.Fprintf(&b, "zk_quasar_pure_pq\t%t\n", st.PurePQ)
 		fmt.Fprintf(&b, "zk_quasar_crypto\t%s\n", st.Crypto)
+		fmt.Fprintf(&b, "zk_quasar_state_hash\t%s\n", st.StateHash)
 		out = b.String()
 	case "stat", "srvr":
 		out = fmt.Sprintf(

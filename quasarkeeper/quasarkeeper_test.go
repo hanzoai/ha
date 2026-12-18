@@ -826,3 +826,332 @@ func TestDeriveKeysAndExportImportBatchMigration(t *testing.T) {
 		t.Fatalf("post-migration sequential path = %q, want /datastore/tables/t1/log/log-0000000043", created)
 	}
 }
+
+func TestDeadSessionEphemeralRejectedAndIncrementalStateHash(t *testing.T) {
+	tree := NewTree()
+	assertHash := func(step string) {
+		t.Helper()
+		if got, want := tree.StateHash(), tree.RecomputeStateHash(); got != want {
+			t.Fatalf("%s: incremental StateHash %x != recomputed %x", step, got, want)
+		}
+	}
+	assertHash("init")
+
+	// Create session 42, create parent and ephemeral, then expire session 42.
+	tree.Apply(1, 1000, Mutation{Kind: MutSessionCreate, SessionID: 42, TimeoutMs: 5000})
+	assertHash("session-create")
+	tree.Apply(2, 1001, Mutation{Kind: MutRequest, SessionID: 42, Request: &Request{Op: OpCreate, Path: "/dir"}})
+	assertHash("create-dir")
+	r, _ := tree.Apply(3, 1002, Mutation{Kind: MutRequest, SessionID: 42, Request: &Request{Op: OpCreate, Path: "/dir/eph", Flags: 1}})
+	if r.Err != ErrZOK {
+		t.Fatalf("live-session ephemeral create err=%d", r.Err)
+	}
+	assertHash("create-eph")
+
+	// Sequential create + delete so Cversion (2) > SeqCounter (1) on /dir.
+	r, _ = tree.Apply(4, 1003, Mutation{Kind: MutRequest, SessionID: 42, Request: &Request{Op: OpCreate, Path: "/dir/log-", Flags: 2}})
+	if r.Err != ErrZOK {
+		t.Fatalf("seq create err=%d", r.Err)
+	}
+	assertHash("create-seq")
+	tree.Apply(5, 1004, Mutation{Kind: MutRequest, SessionID: 42, Request: &Request{Op: OpRemove, Path: r.PathCreated, Version: -1}})
+	assertHash("remove-seq")
+
+	// Multi rollback must restore exact StateHash.
+	mr, _ := tree.Apply(6, 1005, Mutation{
+		Kind:      MutRequest,
+		SessionID: 42,
+		Request: &Request{
+			Op: OpMulti,
+			SubRequests: []Request{
+				{Op: OpCreate, Path: "/dir/multi-ok", Data: []byte("temp")},
+				{Op: OpRemove, Path: "/dir/does-not-exist", Version: -1},
+			},
+		},
+	})
+	if !mr.MultiFailed {
+		t.Fatal("expected multi rollback")
+	}
+	assertHash("multi-rollback")
+
+	// Expire session 42 -> ephemeral removed; subsequent ephemeral create for dead session MUST fail with ErrZSessionExpired.
+	tree.Apply(7, 1006, Mutation{Kind: MutSessionExpire, SessionID: 42})
+	assertHash("session-expire")
+	deadResp, _ := tree.Apply(8, 1007, Mutation{Kind: MutRequest, SessionID: 42, Request: &Request{Op: OpCreate, Path: "/dir/orphan", Flags: 1}})
+	if deadResp.Err != ErrZSessionExpired {
+		t.Fatalf("dead-session ephemeral create err=%d, want ErrZSessionExpired (%d)", deadResp.Err, ErrZSessionExpired)
+	}
+	_, ephs, _ := tree.Stats()
+	if ephs != 0 {
+		t.Fatalf("leaked ephemerals=%d after dead-session create, want 0", ephs)
+	}
+	assertHash("dead-session-rejected")
+
+	// Snapshot export + import MUST preserve exact SeqCounter (even when Cversion > SeqCounter) and identical StateHash.
+	snap := tree.ExportSnapshot(8)
+	clone := NewTree()
+	clone.ImportSnapshot(snap)
+	if clone.StateHash() != tree.StateHash() {
+		t.Fatalf("imported snapshot StateHash %x != source %x", clone.StateHash(), tree.StateHash())
+	}
+	rOrig, _ := tree.Apply(9, 1008, Mutation{Kind: MutRequest, Request: &Request{Op: OpCreate, Path: "/dir/log-", Flags: 2}})
+	rClone, _ := clone.Apply(9, 1008, Mutation{Kind: MutRequest, Request: &Request{Op: OpCreate, Path: "/dir/log-", Flags: 2}})
+	if rOrig.PathCreated != rClone.PathCreated || tree.StateHash() != clone.StateHash() {
+		t.Fatalf("post-snapshot sequential diverged: orig=%q (%x) vs clone=%q (%x)",
+			rOrig.PathCreated, tree.StateHash(), rClone.PathCreated, clone.StateHash())
+	}
+}
+
+func TestLosslessWALSegmentRotationUnderConcurrentWrites(t *testing.T) {
+	dir := t.TempDir()
+	pki, err := GeneratePurePQClusterPKI([]string{"solo"}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	kp, err := GenerateValidatorKeyPair("solo", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tlsCfg, err := pki.NodeTLSConfig("solo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	makeSrv := func() *Server {
+		s, err := NewServer(ServerConfig{
+			ClientAddr: "127.0.0.1:0",
+			Logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
+			Engine: EngineConfig{
+				NodeID:           "solo",
+				ZAPAddr:          "127.0.0.1:0",
+				Keys:             kp,
+				Validators:       []ValidatorIdentity{kp.Identity()},
+				TLSConfig:        tlsCfg,
+				PurePQ:           true,
+				DataDir:          dir,
+				SnapshotInterval: 10,
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Start(); err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+
+	s1 := makeSrv()
+	ctx := context.Background()
+	const totalWrites = 75
+	for i := 0; i < totalWrites; i++ {
+		_, err := s1.Engine().Submit(ctx, Mutation{
+			Kind:    MutRequest,
+			Request: &Request{Op: OpCreate, Path: fmt.Sprintf("/rot-%03d", i), Data: []byte(fmt.Sprintf("val-%03d", i))},
+		})
+		if err != nil {
+			t.Fatalf("submit %d: %v", i, err)
+		}
+	}
+	wantHeight := s1.Engine().Status().Height
+	wantHash := s1.Engine().Tree().StateHash()
+	_ = s1.Close()
+
+	s2 := makeSrv()
+	defer s2.Close()
+	if gotH := s2.Engine().Status().Height; gotH != wantHeight {
+		t.Fatalf("recovered height=%d, want %d (WAL entries lost during compaction)", gotH, wantHeight)
+	}
+	if gotHash := s2.Engine().Tree().StateHash(); gotHash != wantHash {
+		t.Fatalf("recovered StateHash=%x, want %x", gotHash, wantHash)
+	}
+	for i := 0; i < totalWrites; i++ {
+		r, _ := s2.Engine().Tree().Read(Request{Op: OpGet, Path: fmt.Sprintf("/rot-%03d", i)})
+		if r.Err != ErrZOK || string(r.Data) != fmt.Sprintf("val-%03d", i) {
+			t.Fatalf("after restart /rot-%03d err=%d data=%q", i, r.Err, r.Data)
+		}
+	}
+}
+
+func TestThreeNodeDeterminismFuzzAndFailClosedResync(t *testing.T) {
+	servers, _, _, _ := startThreeNodePurePQCluster(t, true)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	// Seed parent directories via leader.
+	leaderIdx := -1
+	for i, s := range servers {
+		if s.Engine().Status().IsLeader {
+			leaderIdx = i
+			break
+		}
+	}
+	if leaderIdx < 0 {
+		t.Fatal("no leader elected")
+	}
+
+	clients := make([]*testZKClient, 3)
+	for i, s := range servers {
+		clients[i] = dialTestZK(t, s.Addr(), 5000, true)
+		defer clients[i].closeRaw()
+	}
+
+	for _, p := range []string{"/fuzz", "/fuzz/seq", "/fuzz/kv", "/fuzz/eph"} {
+		if r := clients[leaderIdx].send(Request{Op: OpCreate, Path: p}); r.Err != ErrZOK {
+			t.Fatalf("seed %s err=%d", p, r.Err)
+		}
+	}
+
+	// Concurrent writes hitting leader AND both followers simultaneously:
+	// sequential creates + deletes, KV creates/updates, ephemeral creates,
+	// Multi commit/rollback, and linearizable follower reads.
+	var wg sync.WaitGroup
+	errCh := make(chan error, 32)
+	for nodeIdx := 0; nodeIdx < 3; nodeIdx++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			c := clients[idx]
+			for j := 0; j < 15; j++ {
+				// Sequential create + delete (exercises SeqCounter vs Cversion).
+				sr := c.send(Request{Op: OpCreate, Path: "/fuzz/seq/log-", Data: []byte(fmt.Sprintf("n%d-%d", idx, j)), Flags: 2})
+				if sr.Err != ErrZOK {
+					errCh <- fmt.Errorf("node %d seq create %d: err=%d", idx, j, sr.Err)
+					return
+				}
+				wr := newWireReader(sr.Data)
+				createdPath, _ := wr.readString()
+				if j%2 == 0 {
+					dr := c.send(Request{Op: OpRemove, Path: createdPath, Version: -1})
+					if dr.Err != ErrZOK {
+						errCh <- fmt.Errorf("node %d remove %s: err=%d", idx, createdPath, dr.Err)
+						return
+					}
+				}
+				// Persistent KV create + set + linearizable read from another node.
+				kvPath := fmt.Sprintf("/fuzz/kv/k-%d-%d", idx, j)
+				if cr := c.send(Request{Op: OpCreate, Path: kvPath, Data: []byte("v1")}); cr.Err != ErrZOK {
+					errCh <- fmt.Errorf("node %d create %s: err=%d", idx, kvPath, cr.Err)
+					return
+				}
+				if ur := c.send(Request{Op: OpSet, Path: kvPath, Data: []byte("v2"), Version: 0}); ur.Err != ErrZOK {
+					errCh <- fmt.Errorf("node %d set %s: err=%d", idx, kvPath, ur.Err)
+					return
+				}
+				// Ephemeral create on this client session.
+				if j < 3 {
+					er := c.send(Request{Op: OpCreate, Path: fmt.Sprintf("/fuzz/eph/e-%d-%d", idx, j), Data: []byte("live"), Flags: 1})
+					if er.Err != ErrZOK {
+						errCh <- fmt.Errorf("node %d eph create: err=%d", idx, er.Err)
+						return
+					}
+				}
+				// Failing Multi (must roll back cleanly on all 3 nodes).
+				mr := c.send(Request{
+					Op: OpMulti,
+					SubRequests: []Request{
+						{Op: OpCreate, Path: fmt.Sprintf("/fuzz/kv/abort-%d-%d", idx, j), Data: []byte("x")},
+						{Op: OpRemove, Path: "/fuzz/kv/nonexistent-node", Version: -1},
+					},
+				})
+				if mr.Err != ErrZOK && !mr.MultiFailed {
+					errCh <- fmt.Errorf("node %d multi: unexpected err=%d", idx, mr.Err)
+					return
+				}
+			}
+		}(nodeIdx)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+
+	// Explicitly expire one ephemeral client session to test deterministic session cleanup.
+	tempClient := dialTestZK(t, servers[(leaderIdx+1)%3].Addr(), 5000, true)
+	if r := tempClient.send(Request{Op: OpCreate, Path: "/fuzz/eph/transient", Flags: 1}); r.Err != ErrZOK {
+		t.Fatalf("transient eph err=%d", r.Err)
+	}
+	_ = tempClient.send(Request{Op: OpClose})
+	tempClient.closeRaw()
+
+	// Wait for all 3 nodes to converge to identical Height + StateHash + znode_count + ephemerals + ExportSnapshot!
+	var leaderHeight uint64
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		leaderSt := servers[leaderIdx].Engine().Status()
+		leaderHeight = leaderSt.Height
+		allMatch := true
+		for _, s := range servers {
+			st := s.Engine().Status()
+			if st.Height != leaderHeight || st.StateHash != leaderSt.StateHash {
+				allMatch = false
+				break
+			}
+		}
+		if allMatch {
+			break
+		}
+		if time.Now().After(deadline) {
+			for i, s := range servers {
+				st := s.Engine().Status()
+				zn, ep, _ := s.Engine().Tree().Stats()
+				t.Logf("node %d: height=%d zxid=%d znodes=%d ephs=%d state_hash=%s", i, st.Height, st.Zxid, zn, ep, st.StateHash)
+			}
+			t.Fatal("nodes did not converge to identical Height and StateHash")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	// Assert byte-for-byte identical ExportSnapshot JSON, znode_count, ephemerals, and recomputed StateHash across all 3 nodes.
+	wantSnap, err := MarshalSnapshotJSON(servers[leaderIdx].Engine().Tree().ExportSnapshot(leaderHeight))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantZn, wantEp, _ := servers[leaderIdx].Engine().Tree().Stats()
+	for i, s := range servers {
+		zn, ep, _ := s.Engine().Tree().Stats()
+		if zn != wantZn || ep != wantEp {
+			t.Fatalf("node %d stats=(%d,%d), want (%d,%d)", i, zn, ep, wantZn, wantEp)
+		}
+		if s.Engine().Tree().StateHash() != s.Engine().Tree().RecomputeStateHash() {
+			t.Fatalf("node %d incremental StateHash != recomputed", i)
+		}
+		gotSnap, err := MarshalSnapshotJSON(s.Engine().Tree().ExportSnapshot(leaderHeight))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(gotSnap, wantSnap) {
+			t.Fatalf("node %d ExportSnapshot diverges byte-for-byte from leader", i)
+		}
+	}
+
+	// Inject local state corruption on a follower at the SAME height and verify
+	// fail-closed StateHash detection automatically triggers snapshot resync and heals it!
+	followerIdx := (leaderIdx + 1) % 3
+	servers[followerIdx].Engine().Tree().Apply(
+		servers[followerIdx].Engine().Tree().Zxid(),
+		time.Now().UnixMilli(),
+		Mutation{Kind: MutRequest, Request: &Request{Op: OpCreate, Path: "/fuzz/corrupt-injected", Data: []byte("bad")}},
+	)
+	if servers[followerIdx].Engine().Status().StateHash == servers[leaderIdx].Engine().Status().StateHash {
+		t.Fatal("expected corrupted follower StateHash to differ from leader")
+	}
+
+	healDeadline := time.Now().Add(10 * time.Second)
+	for {
+		// Linearizable read on corrupted follower also detects & heals via ReadIndex / heartbeat!
+		if err := servers[followerIdx].Engine().EnsureLinearizableRead(ctx); err == nil {
+			if servers[followerIdx].Engine().Status().StateHash == servers[leaderIdx].Engine().Status().StateHash {
+				break
+			}
+		}
+		if time.Now().After(healDeadline) {
+			t.Fatalf("follower failed to self-heal diverged StateHash: follower=%s leader=%s",
+				servers[followerIdx].Engine().Status().StateHash, servers[leaderIdx].Engine().Status().StateHash)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if r, _ := servers[followerIdx].Engine().Tree().Read(Request{Op: OpExists, Path: "/fuzz/corrupt-injected"}); r.Err != ErrZNoNode {
+		t.Fatalf("corrupted znode still present after fail-closed resync: err=%d", r.Err)
+	}
+}

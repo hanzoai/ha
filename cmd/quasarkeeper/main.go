@@ -211,6 +211,7 @@ func runServer(args []string) {
 				"znode_count":    znodes,
 				"ephemerals":     ephs,
 				"data_bytes":     approxBytes,
+				"state_hash":     st.StateHash,
 			}
 			w.Header().Set("Content-Type", "application/json")
 			if !st.QuorumHealthy {
