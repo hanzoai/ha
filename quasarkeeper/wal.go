@@ -18,6 +18,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
 )
 
 const (
@@ -26,13 +27,16 @@ const (
 	walMagic     = uint32(0x514B574C) // "QKWL"
 )
 
-// walStore persists Quasar-finalized entries in an fsynced CRC32-framed
-// append-only log with atomic snapshot compaction. Zero external dependencies.
+// walStore persists Quasar-finalized entries in a CRC32-framed append-only log
+// with periodic group-commit fsync (10ms) and atomic gzipped snapshot compaction.
 type walStore struct {
 	mu      sync.Mutex
 	dir     string
 	file    *os.File
 	entries uint64
+	dirty   bool
+	stopCh  chan struct{}
+	doneCh  chan struct{}
 }
 
 func openWAL(dir string) (*walStore, error) {
@@ -46,17 +50,54 @@ func openWAL(dir string) (*walStore, error) {
 	if err != nil {
 		return nil, fmt.Errorf("quasarkeeper: open wal: %w", err)
 	}
-	return &walStore{dir: dir, file: f}, nil
+	w := &walStore{
+		dir:    dir,
+		file:   f,
+		stopCh: make(chan struct{}),
+		doneCh: make(chan struct{}),
+	}
+	go w.syncLoop()
+	return w, nil
+}
+
+func (w *walStore) syncLoop() {
+	defer close(w.doneCh)
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-w.stopCh:
+			return
+		case <-ticker.C:
+			w.mu.Lock()
+			if w.file != nil && w.dirty {
+				_ = w.file.Sync()
+				w.dirty = false
+			}
+			w.mu.Unlock()
+		}
+	}
 }
 
 func (w *walStore) close() error {
 	if w == nil {
 		return nil
 	}
+	select {
+	case <-w.stopCh:
+	default:
+		close(w.stopCh)
+	}
+	<-w.doneCh
+
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.file == nil {
 		return nil
+	}
+	if w.dirty {
+		_ = w.file.Sync()
+		w.dirty = false
 	}
 	err := w.file.Close()
 	w.file = nil
@@ -76,20 +117,19 @@ func (w *walStore) append(entry CommittedEntry) error {
 	binary.BigEndian.PutUint32(hdr[4:8], uint32(len(raw)))
 	binary.BigEndian.PutUint32(hdr[8:12], crc32.ChecksumIEEE(raw))
 
+	buf := make([]byte, 12+len(raw))
+	copy(buf[0:12], hdr[:])
+	copy(buf[12:], raw)
+
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.file == nil {
 		return errors.New("quasarkeeper: wal closed")
 	}
-	if _, err := w.file.Write(hdr[:]); err != nil {
+	if _, err := w.file.Write(buf); err != nil {
 		return err
 	}
-	if _, err := w.file.Write(raw); err != nil {
-		return err
-	}
-	if err := w.file.Sync(); err != nil {
-		return err
-	}
+	w.dirty = true
 	w.entries++
 	return nil
 }
