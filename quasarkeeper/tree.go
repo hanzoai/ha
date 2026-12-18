@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 )
@@ -61,16 +62,26 @@ const (
 	MutSessionCreate
 	MutSessionExpire
 	MutImportSnapshot
+	MutImportBatch
 )
+
+// ImportBatch is a chunked set of persistent znodes committed atomically via
+// Quasar consensus during zero-downtime migration from legacy Keeper storage.
+type ImportBatch struct {
+	Nodes   []ZNode `json:"nodes"`
+	MaxZxid int64   `json:"max_zxid,omitempty"`
+	Compact bool    `json:"compact,omitempty"`
+}
 
 // Mutation is the deterministic payload committed in a Quasar finalized entry.
 type Mutation struct {
-	Kind      MutationKind         `json:"kind"`
-	SessionID int64                `json:"session_id,omitempty"`
-	TimeoutMs int32                `json:"timeout_ms,omitempty"`
-	Password  [PasswordLength]byte `json:"password,omitempty"`
-	Request   *Request             `json:"request,omitempty"`
-	Snapshot  *TreeSnapshot        `json:"snapshot,omitempty"`
+	Kind        MutationKind         `json:"kind"`
+	SessionID   int64                `json:"session_id,omitempty"`
+	TimeoutMs   int32                `json:"timeout_ms,omitempty"`
+	Password    [PasswordLength]byte `json:"password,omitempty"`
+	Request     *Request             `json:"request,omitempty"`
+	Snapshot    *TreeSnapshot        `json:"snapshot,omitempty"`
+	ImportBatch *ImportBatch         `json:"import_batch,omitempty"`
 }
 
 // WatchTrigger describes a state transition that must fire matching watches.
@@ -273,21 +284,166 @@ func (t *Tree) importSnapshotLocked(snap TreeSnapshot) {
 		}
 	}
 
-	// Rebuild parent -> children links & NumChildren counts.
-	for p := range t.nodes {
+	// Rebuild parent -> children links, NumChildren counts, and monotonic SeqCounter.
+	for p, n := range t.nodes {
+		if n.Stat.Czxid > t.zxid {
+			t.zxid = n.Stat.Czxid
+		}
+		if n.Stat.Mzxid > t.zxid {
+			t.zxid = n.Stat.Mzxid
+		}
+		if n.Stat.Pzxid > t.zxid {
+			t.zxid = n.Stat.Pzxid
+		}
 		if p == "/" {
 			continue
 		}
 		par := parentPath(p)
 		if pn, ok := t.nodes[par]; ok {
-			pn.Children[baseName(p)] = struct{}{}
+			bn := baseName(p)
+			pn.Children[bn] = struct{}{}
+			if seq, hasSeq := parseTrailingSeq10(bn); hasSeq && seq+1 > pn.SeqCounter {
+				pn.SeqCounter = seq + 1
+			}
 		}
 	}
 	for _, n := range t.nodes {
 		n.Stat.NumChildren = int32(len(n.Children))
+		if n.Stat.Cversion > n.SeqCounter {
+			n.SeqCounter = n.Stat.Cversion
+		}
 	}
 
 	t.seedSystemNodes()
+}
+
+func (t *Tree) applyImportBatchLocked(batch ImportBatch) {
+	for _, raw := range batch.Nodes {
+		if raw.Stat.EphemeralOwner != 0 {
+			continue
+		}
+		p, ok := normalizePath(raw.Path)
+		if !ok || p == "/" {
+			continue
+		}
+		if p == "/keeper" || strings.HasPrefix(p, "/keeper/") {
+			continue
+		}
+		// Ensure ancestor chain exists if a parent was not yet imported.
+		t.ensureParentsLocked(p)
+
+		dataCopy := append([]byte(nil), raw.Data...)
+		acls := raw.ACLs
+		if len(acls) == 0 {
+			acls = DefaultACLs()
+		} else {
+			acls = append([]ACL(nil), acls...)
+		}
+		st := raw.Stat
+		st.EphemeralOwner = 0
+		st.DataLength = int32(len(dataCopy))
+
+		if st.Czxid > t.zxid {
+			t.zxid = st.Czxid
+		}
+		if st.Mzxid > t.zxid {
+			t.zxid = st.Mzxid
+		}
+		if st.Pzxid > t.zxid {
+			t.zxid = st.Pzxid
+		}
+
+		if existing, exists := t.nodes[p]; exists {
+			t.approxBytes += int64(len(dataCopy)) - int64(len(existing.Data))
+			existing.Data = dataCopy
+			existing.ACLs = acls
+			st.NumChildren = int32(len(existing.Children))
+			existing.Stat = st
+			if raw.SeqCounter > existing.SeqCounter {
+				existing.SeqCounter = raw.SeqCounter
+			}
+			if st.Cversion > existing.SeqCounter {
+				existing.SeqCounter = st.Cversion
+			}
+		} else {
+			seq := raw.SeqCounter
+			if st.Cversion > seq {
+				seq = st.Cversion
+			}
+			t.nodes[p] = &ZNode{
+				Path:       p,
+				Data:       dataCopy,
+				ACLs:       acls,
+				Stat:       st,
+				SeqCounter: seq,
+				Children:   make(map[string]struct{}),
+			}
+			t.approxBytes += int64(len(p) + len(dataCopy))
+		}
+
+		par := parentPath(p)
+		if pn, ok := t.nodes[par]; ok {
+			bn := baseName(p)
+			if pn.Children == nil {
+				pn.Children = make(map[string]struct{})
+			}
+			pn.Children[bn] = struct{}{}
+			pn.Stat.NumChildren = int32(len(pn.Children))
+			if seq, hasSeq := parseTrailingSeq10(bn); hasSeq && seq+1 > pn.SeqCounter {
+				pn.SeqCounter = seq + 1
+			}
+			if pn.Stat.Cversion > pn.SeqCounter {
+				pn.SeqCounter = pn.Stat.Cversion
+			}
+		}
+	}
+	if batch.MaxZxid > t.zxid {
+		t.zxid = batch.MaxZxid
+	}
+}
+
+func (t *Tree) ensureParentsLocked(path string) {
+	par := parentPath(path)
+	if par == "/" {
+		return
+	}
+	if _, ok := t.nodes[par]; ok {
+		return
+	}
+	t.ensureParentsLocked(par)
+	n := &ZNode{
+		Path:     par,
+		ACLs:     DefaultACLs(),
+		Children: make(map[string]struct{}),
+	}
+	t.nodes[par] = n
+	t.approxBytes += int64(len(par))
+	gp := parentPath(par)
+	if gpn, ok := t.nodes[gp]; ok {
+		bn := baseName(par)
+		gpn.Children[bn] = struct{}{}
+		gpn.Stat.NumChildren = int32(len(gpn.Children))
+	}
+}
+
+// parseTrailingSeq10 extracts a trailing 10-digit ZooKeeper sequential number
+// (e.g. "log-0000012345" -> 12345, "0000000007" -> 7) so migrated sequential
+// counters never collide with existing ClickHouse ReplicatedMergeTree znodes.
+func parseTrailingSeq10(name string) (int32, bool) {
+	if len(name) < 10 {
+		return 0, false
+	}
+	tail := name[len(name)-10:]
+	for i := 0; i < 10; i++ {
+		if tail[i] < '0' || tail[i] > '9' {
+			return 0, false
+		}
+	}
+	v, err := strconv.ParseInt(tail, 10, 32)
+	if err != nil || v < 0 {
+		return 0, false
+	}
+	return int32(v), true
 }
 
 // SessionExists reports whether sessionID is currently active in consensus state.
@@ -568,6 +724,12 @@ func (t *Tree) Apply(zxid, tsMs int64, mut Mutation) (Response, []WatchTrigger) 
 			if zxid > t.zxid {
 				t.zxid = zxid
 			}
+		}
+		return Response{Zxid: t.zxid, Err: ErrZOK}, nil
+
+	case MutImportBatch:
+		if mut.ImportBatch != nil {
+			t.applyImportBatchLocked(*mut.ImportBatch)
 		}
 		return Response{Zxid: t.zxid, Err: ErrZOK}, nil
 

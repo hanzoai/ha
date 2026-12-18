@@ -741,3 +741,88 @@ func TestWALPersistenceAndSnapshotRoundTrip(t *testing.T) {
 		t.Fatalf("imported tree /k-7 got err=%d data=%q", r.Err, r.Data)
 	}
 }
+
+func TestDeriveKeysAndExportImportBatchMigration(t *testing.T) {
+	seed := []byte("hanzo-quasarkeeper-deterministic-test-seed")
+	k1a, err := DeriveValidatorKeyPair(seed, "quasarkeeper-0", "127.0.0.1:9234")
+	if err != nil {
+		t.Fatal(err)
+	}
+	k1b, err := DeriveValidatorKeyPair(seed, "quasarkeeper-0", "127.0.0.1:9234")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(k1a.Identity().BLSPubKey, k1b.Identity().BLSPubKey) ||
+		!bytes.Equal(k1a.Identity().MLDSAPubKey, k1b.Identity().MLDSAPubKey) {
+		t.Fatal("DeriveValidatorKeyPair is not deterministic")
+	}
+
+	// Spin up source server (simulating live ClickHouse Keeper) + 3-node Quasar Keeper target.
+	srcServers, _, _, _ := startThreeNodePurePQCluster(t, false)
+	dstServers, _, _, _ := startThreeNodePurePQCluster(t, true)
+
+	srcClient := dialTestZK(t, srcServers[0].Addr(), 5000, false)
+	defer srcClient.closeRaw()
+
+	// Seed source with persistent metadata, sequential log entries, and an ephemeral node.
+	for _, req := range []Request{
+		{Op: OpCreate, Path: "/datastore", Data: nil},
+		{Op: OpCreate, Path: "/datastore/tables", Data: nil},
+		{Op: OpCreate, Path: "/datastore/tables/t1", Data: nil},
+		{Op: OpCreate, Path: "/datastore/tables/t1/metadata", Data: []byte("columns format version: 1")},
+		{Op: OpCreate, Path: "/datastore/tables/t1/log", Data: nil},
+		{Op: OpCreate, Path: "/datastore/tables/t1/log/log-0000000042", Data: []byte("entry-42")},
+		{Op: OpCreate, Path: "/datastore/tables/t1/is_active", Data: []byte("old-session"), Flags: 1}, // ephemeral
+	} {
+		if r := srcClient.send(req); r.Err != ErrZOK {
+			t.Fatalf("seed %s err=%d", req.Path, r.Err)
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	exported, stats, err := ExportSubtree(ctx, srcServers[0].Addr(), "/datastore", 4)
+	if err != nil {
+		t.Fatalf("ExportSubtree: %v", err)
+	}
+	if stats.PersistentNodes != 6 || stats.SkippedEphNodes != 1 {
+		t.Fatalf("unexpected export stats: %+v", stats)
+	}
+
+	// Simulate high live NuRaft zxid (50,000,000) and commit via 3-node Quasar PQ consensus!
+	const highZxid = int64(50_000_000)
+	if _, err := dstServers[0].Engine().Submit(ctx, Mutation{
+		Kind: MutImportBatch,
+		ImportBatch: &ImportBatch{
+			Nodes:   exported,
+			MaxZxid: highZxid,
+			Compact: true,
+		},
+	}); err != nil {
+		t.Fatalf("MutImportBatch failed: %v", err)
+	}
+
+	// Spot-check all 3 Quasar Keeper nodes byte-for-byte.
+	for i, srv := range dstServers {
+		checked, err := VerifySpotChecks(srv.Addr(), exported, 20)
+		if err != nil || checked == 0 {
+			t.Fatalf("VerifySpotChecks node %d: checked=%d err=%v", i, checked, err)
+		}
+	}
+
+	// Next sequential create under /log MUST be >= log-0000000043 AND zxid > 50,000,000!
+	dstClient := dialTestZK(t, dstServers[0].Addr(), 5000, false)
+	defer dstClient.closeRaw()
+	seqResp := dstClient.send(Request{Op: OpCreate, Path: "/datastore/tables/t1/log/log-", Data: []byte("entry-next"), Flags: 2})
+	if seqResp.Err != ErrZOK {
+		t.Fatalf("post-migration sequential Create err=%d", seqResp.Err)
+	}
+	if seqResp.Zxid <= highZxid {
+		t.Fatalf("post-migration zxid %d regressed below %d", seqResp.Zxid, highZxid)
+	}
+	wr := newWireReader(seqResp.Data)
+	created, _ := wr.readString()
+	if created != "/datastore/tables/t1/log/log-0000000043" {
+		t.Fatalf("post-migration sequential path = %q, want /datastore/tables/t1/log/log-0000000043", created)
+	}
+}

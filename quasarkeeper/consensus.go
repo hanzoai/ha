@@ -63,7 +63,7 @@ var (
 
 const (
 	quasarFIPSContext = "Hanzo/HA/QuasarKeeper/v1"
-	defaultRPCTimeout = 2 * time.Second
+	defaultRPCTimeout = 5 * time.Second
 )
 
 // ValidatorIdentity holds a validator's public BLS-12-381 and FIPS 204 ML-DSA-65 keys.
@@ -82,6 +82,37 @@ type ValidatorKeyPair struct {
 	BLSPub    *bls.PublicKey
 	MLDSAPriv *mldsa.PrivateKey
 	MLDSAPub  *mldsa.PublicKey
+}
+
+// DeriveValidatorKeyPair deterministically derives a BLS-12-381 and FIPS 204
+// ML-DSA-65 keypair for nodeID from a shared cluster seed so all StatefulSet
+// peers independently compute the exact same committed validator set at boot
+// and across restarts.
+func DeriveValidatorKeyPair(clusterSeed []byte, nodeID, zapAddr string) (*ValidatorKeyPair, error) {
+	if len(clusterSeed) == 0 || nodeID == "" {
+		return nil, errors.New("quasarkeeper: clusterSeed and nodeID are required")
+	}
+	blsIn := append([]byte("hanzo/quasarkeeper/bls/v1:"+nodeID+":"), clusterSeed...)
+	blsSeed := sha256.Sum256(blsIn)
+	blsSec, err := bls.SecretKeyFromSeed(blsSeed[:])
+	if err != nil {
+		return nil, fmt.Errorf("quasarkeeper: derive BLS key: %w", err)
+	}
+	mlIn := append([]byte("hanzo/quasarkeeper/mldsa65/v1:"+nodeID+":"), clusterSeed...)
+	mlSeed := sha256.Sum256(mlIn)
+	mlPriv, err := mldsa.GenerateKey(bytes.NewReader(mlSeed[:]), mldsa.MLDSA65)
+	if err != nil {
+		return nil, fmt.Errorf("quasarkeeper: derive ML-DSA-65 key: %w", err)
+	}
+	mlPub := mlPriv.Public().(*mldsa.PublicKey)
+	return &ValidatorKeyPair{
+		NodeID:    nodeID,
+		ZAPAddr:   zapAddr,
+		BLSSec:    blsSec,
+		BLSPub:    blsSec.PublicKey(),
+		MLDSAPriv: mlPriv,
+		MLDSAPub:  mlPub,
+	}, nil
 }
 
 // GenerateValidatorKeyPair generates fresh BLS-12-381 and FIPS 204 ML-DSA-65
@@ -612,6 +643,9 @@ func (e *Engine) proposeAsLeader(ctx context.Context, mut Mutation) (Response, C
 	e.mu.RUnlock()
 
 	zxid := int64(nextHeight)
+	if curZxid := e.tree.Zxid(); curZxid >= zxid {
+		zxid = curZxid + 1
+	}
 	tsMs := time.Now().UnixMilli()
 	valHash, err := computeMutationHash(nextHeight, zxid, tsMs, mut)
 	if err != nil {
@@ -827,7 +861,10 @@ func (e *Engine) applyCommitted(entry CommittedEntry) (Response, []WatchTrigger,
 			}
 		}
 	}
-	shouldCompact := e.wal != nil && e.cfg.SnapshotInterval > 0 && uint64(len(e.logEntries)) >= e.cfg.SnapshotInterval
+	forceCompact := entry.Mutation.Kind == MutImportBatch &&
+		entry.Mutation.ImportBatch != nil &&
+		entry.Mutation.ImportBatch.Compact
+	shouldCompact := e.wal != nil && (forceCompact || (e.cfg.SnapshotInterval > 0 && uint64(len(e.logEntries)) >= e.cfg.SnapshotInterval))
 	curHeight := e.height
 	e.mu.Unlock()
 
