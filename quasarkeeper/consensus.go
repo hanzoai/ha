@@ -62,8 +62,12 @@ var (
 )
 
 const (
-	quasarFIPSContext = "Hanzo/HA/QuasarKeeper/v1"
-	defaultRPCTimeout = 5 * time.Second
+	quasarFIPSContext       = "Hanzo/HA/QuasarKeeper/v1"
+	defaultRPCTimeout       = 5 * time.Second
+	defaultSnapshotInterval = 25000
+	maxRetainedLogEntries   = 50000
+	syncSnapChunkSize       = 2000
+	syncMaxEntriesPerRPC    = 500
 )
 
 // ValidatorIdentity holds a validator's public BLS-12-381 and FIPS 204 ML-DSA-65 keys.
@@ -221,11 +225,19 @@ type finalizedAck struct {
 
 type syncReq struct {
 	FromHeight uint64 `json:"from_height"`
+	SnapOffset int    `json:"snap_offset,omitempty"`
 }
 
 type syncResp struct {
-	Snapshot *TreeSnapshot    `json:"snapshot,omitempty"`
-	Entries  []CommittedEntry `json:"entries,omitempty"`
+	NeedSnapshot bool             `json:"need_snapshot,omitempty"`
+	SnapHeight   uint64           `json:"snap_height,omitempty"`
+	SnapZxid     int64            `json:"snap_zxid,omitempty"`
+	SnapOffset   int              `json:"snap_offset,omitempty"`
+	SnapTotal    int              `json:"snap_total,omitempty"`
+	SnapNodes    []ZNode          `json:"snap_nodes,omitempty"`
+	SnapSessions []SessionRecord  `json:"snap_sessions,omitempty"`
+	Entries      []CommittedEntry `json:"entries,omitempty"`
+	HasMore      bool             `json:"has_more,omitempty"`
 }
 
 type forwardReq struct {
@@ -304,6 +316,12 @@ type Engine struct {
 	lastLeaderPing   time.Time
 	logBaseHeight    uint64
 	logEntries       []CommittedEntry
+	walSinceCompact  uint64
+	compactInFlight  atomic.Bool
+	syncInFlight     atomic.Bool
+	cachedSnapMu     sync.Mutex
+	cachedSnap       *TreeSnapshot
+	cachedSnapAt     time.Time
 	sessionLastTouch map[int64]time.Time
 	quorumHealthy    atomic.Bool
 	closed           atomic.Bool
@@ -337,7 +355,7 @@ func NewEngine(cfg EngineConfig) (*Engine, error) {
 		cfg.ElectionTimeout = 900 * time.Millisecond
 	}
 	if cfg.SnapshotInterval == 0 {
-		cfg.SnapshotInterval = 5000
+		cfg.SnapshotInterval = defaultSnapshotInterval
 	}
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
@@ -843,6 +861,12 @@ func (e *Engine) applyCommitted(entry CommittedEntry) (Response, []WatchTrigger,
 		e.height = entry.Height
 		e.lastHash = entry.Cert.ValueHash
 		e.logEntries = append(e.logEntries, entry)
+		e.walSinceCompact++
+		if len(e.logEntries) > maxRetainedLogEntries {
+			drop := len(e.logEntries) - maxRetainedLogEntries
+			e.logBaseHeight = e.logEntries[drop-1].Height
+			e.logEntries = append([]CommittedEntry(nil), e.logEntries[drop:]...)
+		}
 	}
 	if entry.Epoch > e.epoch {
 		e.epoch = entry.Epoch
@@ -864,17 +888,25 @@ func (e *Engine) applyCommitted(entry CommittedEntry) (Response, []WatchTrigger,
 	forceCompact := entry.Mutation.Kind == MutImportBatch &&
 		entry.Mutation.ImportBatch != nil &&
 		entry.Mutation.ImportBatch.Compact
-	shouldCompact := e.wal != nil && (forceCompact || (e.cfg.SnapshotInterval > 0 && uint64(len(e.logEntries)) >= e.cfg.SnapshotInterval))
+	shouldCompact := e.wal != nil && (forceCompact || (e.cfg.SnapshotInterval > 0 && e.walSinceCompact >= e.cfg.SnapshotInterval))
 	curHeight := e.height
+	if shouldCompact {
+		e.walSinceCompact = 0
+	}
 	e.mu.Unlock()
 
 	if shouldCompact {
-		snap := e.tree.ExportSnapshot(curHeight)
-		if err := e.wal.saveSnapshot(snap); err == nil {
-			e.mu.Lock()
-			e.logBaseHeight = curHeight
-			e.logEntries = nil
-			e.mu.Unlock()
+		if forceCompact {
+			snap := e.tree.ExportSnapshot(curHeight)
+			_ = e.wal.saveSnapshot(snap)
+		} else if e.compactInFlight.CompareAndSwap(false, true) {
+			e.wg.Add(1)
+			go func(h uint64) {
+				defer e.wg.Done()
+				defer e.compactInFlight.Store(false)
+				snap := e.tree.ExportSnapshot(h)
+				_ = e.wal.saveSnapshot(snap)
+			}(curHeight)
 		}
 	}
 	return resp, triggers, nil
@@ -1091,23 +1123,66 @@ func (e *Engine) handleZAPSyncReq(_ context.Context, _ string, msg *zap.Message)
 	if err := decodeZAPJSON(msg, &req); err != nil {
 		return encodeZAPJSON(ZAPOpSyncReq, syncResp{})
 	}
-	e.mu.RLock()
-	baseH := e.logBaseHeight
-	curH := e.height
-	var out []CommittedEntry
-	if req.FromHeight >= baseH {
-		for _, ent := range e.logEntries {
-			if ent.Height > req.FromHeight {
-				out = append(out, ent)
+	if req.SnapOffset == 0 {
+		e.mu.RLock()
+		baseH := e.logBaseHeight
+		if req.FromHeight >= baseH {
+			var out []CommittedEntry
+			hasMore := false
+			for _, ent := range e.logEntries {
+				if ent.Height > req.FromHeight {
+					if len(out) >= syncMaxEntriesPerRPC {
+						hasMore = true
+						break
+					}
+					out = append(out, ent)
+				}
 			}
+			e.mu.RUnlock()
+			return encodeZAPJSON(ZAPOpSyncReq, syncResp{Entries: out, HasMore: hasMore})
 		}
 		e.mu.RUnlock()
-		return encodeZAPJSON(ZAPOpSyncReq, syncResp{Entries: out})
 	}
-	e.mu.RUnlock()
 
-	snap := e.tree.ExportSnapshot(curH)
-	return encodeZAPJSON(ZAPOpSyncReq, syncResp{Snapshot: &snap})
+	// Far-behind peer: serve chunked snapshot pages (syncSnapChunkSize znodes per
+	// ZAP RPC, ~500 KB) so even 500k+ znode trees never exceed ZAP frame limits.
+	e.cachedSnapMu.Lock()
+	if e.cachedSnap == nil || (req.SnapOffset == 0 && time.Since(e.cachedSnapAt) > 15*time.Second) {
+		e.mu.RLock()
+		curH := e.height
+		e.mu.RUnlock()
+		snap := e.tree.ExportSnapshot(curH)
+		e.cachedSnap = &snap
+		e.cachedSnapAt = time.Now()
+	}
+	snap := e.cachedSnap
+	e.cachedSnapMu.Unlock()
+
+	total := len(snap.Nodes)
+	off := req.SnapOffset
+	if off < 0 {
+		off = 0
+	}
+	if off > total {
+		off = total
+	}
+	end := off + syncSnapChunkSize
+	if end > total {
+		end = total
+	}
+	sr := syncResp{
+		NeedSnapshot: true,
+		SnapHeight:   snap.LastHeight,
+		SnapZxid:     snap.Zxid,
+		SnapOffset:   off,
+		SnapTotal:    total,
+		SnapNodes:    snap.Nodes[off:end],
+		HasMore:      end < total,
+	}
+	if off == 0 {
+		sr.SnapSessions = snap.Sessions
+	}
+	return encodeZAPJSON(ZAPOpSyncReq, sr)
 }
 
 func (e *Engine) handleZAPForward(_ context.Context, from string, msg *zap.Message) (*zap.Message, error) {
@@ -1466,47 +1541,83 @@ func (e *Engine) syncFromPeer(ctx context.Context, peerID string) error {
 	if peerID == "" || peerID == e.cfg.NodeID {
 		return nil
 	}
-	e.mu.RLock()
-	fromH := e.height
-	e.mu.RUnlock()
+	if !e.syncInFlight.CompareAndSwap(false, true) {
+		return nil
+	}
+	defer e.syncInFlight.Store(false)
 
-	rctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	var resp syncResp
-	if err := e.callPeerJSON(rctx, peerID, ZAPOpSyncReq, syncReq{FromHeight: fromH}, &resp); err != nil {
-		return err
-	}
-	if resp.Snapshot != nil && resp.Snapshot.LastHeight > fromH {
-		e.tree.ImportSnapshot(*resp.Snapshot)
-		if e.wal != nil {
-			_ = e.wal.saveSnapshot(*resp.Snapshot)
-		}
-		e.mu.Lock()
-		e.height = resp.Snapshot.LastHeight
-		e.logBaseHeight = resp.Snapshot.LastHeight
-		e.logEntries = nil
-		e.mu.Unlock()
-	}
-	for _, ent := range resp.Entries {
-		if err := e.VerifyCert(ent); err != nil {
-			return err
-		}
+	for {
 		e.mu.RLock()
-		curH := e.height
+		fromH := e.height
 		e.mu.RUnlock()
-		if ent.Height <= curH {
-			continue
-		}
-		if ent.Height != curH+1 {
-			return fmt.Errorf("quasarkeeper: non-contiguous sync height %d after %d", ent.Height, curH)
-		}
-		_, triggers, err := e.applyCommitted(ent)
+
+		rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		var resp syncResp
+		err := e.callPeerJSON(rctx, peerID, ZAPOpSyncReq, syncReq{FromHeight: fromH}, &resp)
+		cancel()
 		if err != nil {
 			return err
 		}
-		e.watches.fire(triggers)
+
+		if resp.NeedSnapshot && resp.SnapHeight > fromH {
+			fullSnap := TreeSnapshot{
+				Zxid:       resp.SnapZxid,
+				LastHeight: resp.SnapHeight,
+				Nodes:      make([]ZNode, 0, resp.SnapTotal),
+				Sessions:   resp.SnapSessions,
+			}
+			fullSnap.Nodes = append(fullSnap.Nodes, resp.SnapNodes...)
+			nextOff := resp.SnapOffset + len(resp.SnapNodes)
+			for resp.HasMore && nextOff < resp.SnapTotal {
+				cctx, ccancel := context.WithTimeout(ctx, 10*time.Second)
+				var page syncResp
+				perr := e.callPeerJSON(cctx, peerID, ZAPOpSyncReq, syncReq{FromHeight: fromH, SnapOffset: nextOff}, &page)
+				ccancel()
+				if perr != nil {
+					return perr
+				}
+				fullSnap.Nodes = append(fullSnap.Nodes, page.SnapNodes...)
+				nextOff = page.SnapOffset + len(page.SnapNodes)
+				resp.HasMore = page.HasMore
+			}
+			e.tree.ImportSnapshot(fullSnap)
+			if e.wal != nil {
+				_ = e.wal.saveSnapshot(fullSnap)
+			}
+			e.mu.Lock()
+			e.height = fullSnap.LastHeight
+			e.logBaseHeight = fullSnap.LastHeight
+			e.logEntries = nil
+			e.walSinceCompact = 0
+			e.mu.Unlock()
+			// Loop to catch up any incremental entries committed during snapshot paging.
+			continue
+		}
+
+		for _, ent := range resp.Entries {
+			if err := e.VerifyCert(ent); err != nil {
+				return err
+			}
+			e.mu.RLock()
+			curH := e.height
+			e.mu.RUnlock()
+			if ent.Height <= curH {
+				continue
+			}
+			if ent.Height != curH+1 {
+				return fmt.Errorf("quasarkeeper: non-contiguous sync height %d after %d", ent.Height, curH)
+			}
+			_, triggers, err := e.applyCommitted(ent)
+			if err != nil {
+				return err
+			}
+			e.watches.fire(triggers)
+		}
+
+		if !resp.HasMore || len(resp.Entries) == 0 {
+			return nil
+		}
 	}
-	return nil
 }
 
 func (e *Engine) forwardToLeader(ctx context.Context, leaderID string, mut Mutation) (Response, string, error) {
