@@ -24,6 +24,7 @@ ha (root, zero external deps)
               └── lease    (QuorumStore, MemoryStore, Elector CAS + monotonic epochs + Quasar certs)
                     ├── ledger   (immutable hash-chained Quasar state ledger, StateRoot, Verify, StateAt)
                     ├── kine     (hanzoai/kine etcd v3 KV.Txn ModRevision CAS adapter)
+                    ├── quasarkeeper (Native Go ZooKeeper/ClickHouse Keeper :9181 server backed by Quasar BLS-12-381+ML-DSA-65 over Pure-PQ ZAP; ZERO Raft/NuRaft)
                     ├── ingress  (DynamicProvider + EpochConnectionTracker for hanzo-ingress)
                     └── adapters (SQL PG18 + Ledger, Hanzo KV Native Quasar & Sentinel + Ledger, S3, Datastore, Base, Cloud, Chain hanzod/luxd/zood)
 ```
