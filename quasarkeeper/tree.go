@@ -7,6 +7,8 @@ package quasarkeeper
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"sort"
@@ -96,6 +98,8 @@ type WatchTrigger struct {
 type TreeSnapshot struct {
 	Zxid       int64           `json:"zxid"`
 	LastHeight uint64          `json:"last_height"`
+	LastHash   [32]byte        `json:"last_hash,omitempty"`
+	ExactSeq   bool            `json:"exact_seq,omitempty"`
 	Nodes      []ZNode         `json:"nodes"`
 	Sessions   []SessionRecord `json:"sessions,omitempty"`
 }
@@ -109,6 +113,7 @@ type Tree struct {
 	approxBytes  int64
 	ephemerals   int64
 	nextSeqAlloc int64
+	stateHash    [32]byte
 }
 
 // NewTree constructs an initialized Keeper tree with root "/" and virtual
@@ -133,6 +138,7 @@ func (t *Tree) seedSystemNodes() {
 	t.ensureSystemNode("/keeper", nil)
 	t.ensureSystemNode("/keeper/api_version", []byte("1"))
 	t.ensureSystemNode("/keeper/feature_flags", KeeperFeatureFlagsBytes())
+	t.recomputeStateHashLocked()
 }
 
 func (t *Tree) ensureSystemNode(path string, data []byte) {
@@ -168,6 +174,94 @@ func (t *Tree) Zxid() int64 {
 	return t.zxid
 }
 
+// StateHash returns the O(1) incrementally maintained deterministic SHA-256
+// multiset digest over all ZNodes and active SessionRecords in the tree.
+func (t *Tree) StateHash() [32]byte {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return t.stateHash
+}
+
+// RecomputeStateHash recomputes the full tree StateHash from scratch (used by
+// verification tests to prove incremental StateHash matches a full scan).
+func (t *Tree) RecomputeStateHash() [32]byte {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return t.computeFullStateHashLocked()
+}
+
+func (t *Tree) recomputeStateHashLocked() {
+	t.stateHash = t.computeFullStateHashLocked()
+}
+
+func (t *Tree) computeFullStateHashLocked() [32]byte {
+	var acc [32]byte
+	for _, n := range t.nodes {
+		xorHash(&acc, hashZNode(n))
+	}
+	for _, s := range t.sessions {
+		xorHash(&acc, hashSession(s))
+	}
+	return acc
+}
+
+func xorHash(dst *[32]byte, h [32]byte) {
+	for i := range dst {
+		dst[i] ^= h[i]
+	}
+}
+
+func hashZNode(n *ZNode) [32]byte {
+	h := sha256.New()
+	_, _ = h.Write([]byte("qk-znode-v1:"))
+	var buf [88]byte
+	binary.BigEndian.PutUint64(buf[0:8], uint64(len(n.Path)))
+	_, _ = h.Write(buf[0:8])
+	_, _ = h.Write([]byte(n.Path))
+	binary.BigEndian.PutUint64(buf[0:8], uint64(len(n.Data)))
+	_, _ = h.Write(buf[0:8])
+	_, _ = h.Write(n.Data)
+	binary.BigEndian.PutUint64(buf[0:8], uint64(n.Stat.Czxid))
+	binary.BigEndian.PutUint64(buf[8:16], uint64(n.Stat.Mzxid))
+	binary.BigEndian.PutUint64(buf[16:24], uint64(n.Stat.Ctime))
+	binary.BigEndian.PutUint64(buf[24:32], uint64(n.Stat.Mtime))
+	binary.BigEndian.PutUint32(buf[32:36], uint32(n.Stat.Version))
+	binary.BigEndian.PutUint32(buf[36:40], uint32(n.Stat.Cversion))
+	binary.BigEndian.PutUint32(buf[40:44], uint32(n.Stat.Aversion))
+	binary.BigEndian.PutUint64(buf[44:52], uint64(n.Stat.EphemeralOwner))
+	binary.BigEndian.PutUint32(buf[52:56], uint32(n.Stat.DataLength))
+	binary.BigEndian.PutUint32(buf[56:60], uint32(n.Stat.NumChildren))
+	binary.BigEndian.PutUint64(buf[60:68], uint64(n.Stat.Pzxid))
+	binary.BigEndian.PutUint32(buf[68:72], uint32(n.SeqCounter))
+	binary.BigEndian.PutUint32(buf[72:76], uint32(len(n.ACLs)))
+	_, _ = h.Write(buf[0:76])
+	for _, a := range n.ACLs {
+		binary.BigEndian.PutUint32(buf[0:4], uint32(a.Permissions))
+		binary.BigEndian.PutUint32(buf[4:8], uint32(len(a.Scheme)))
+		binary.BigEndian.PutUint32(buf[8:12], uint32(len(a.ID)))
+		_, _ = h.Write(buf[0:12])
+		_, _ = h.Write([]byte(a.Scheme))
+		_, _ = h.Write([]byte(a.ID))
+	}
+	var out [32]byte
+	copy(out[:], h.Sum(nil))
+	return out
+}
+
+func hashSession(s *SessionRecord) [32]byte {
+	h := sha256.New()
+	_, _ = h.Write([]byte("qk-sess-v1:"))
+	var buf [20]byte
+	binary.BigEndian.PutUint64(buf[0:8], uint64(s.ID))
+	binary.BigEndian.PutUint32(buf[8:12], uint32(s.TimeoutMs))
+	binary.BigEndian.PutUint64(buf[12:20], uint64(s.CreatedMs))
+	_, _ = h.Write(buf[:])
+	_, _ = h.Write(s.Password[:])
+	var out [32]byte
+	copy(out[:], h.Sum(nil))
+	return out
+}
+
 // Stats returns live znode count, ephemeral count, and approximate data bytes.
 func (t *Tree) Stats() (znodeCount int, ephemeralCount int, approxDataBytes int64) {
 	t.mu.RLock()
@@ -189,6 +283,7 @@ func (t *Tree) ExportSnapshot(lastHeight uint64) TreeSnapshot {
 	snap := TreeSnapshot{
 		Zxid:       t.zxid,
 		LastHeight: lastHeight,
+		ExactSeq:   true,
 		Nodes:      make([]ZNode, 0, len(paths)),
 		Sessions:   make([]SessionRecord, 0, len(t.sessions)),
 	}
@@ -302,14 +397,16 @@ func (t *Tree) importSnapshotLocked(snap TreeSnapshot) {
 		if pn, ok := t.nodes[par]; ok {
 			bn := baseName(p)
 			pn.Children[bn] = struct{}{}
-			if seq, hasSeq := parseTrailingSeq10(bn); hasSeq && seq+1 > pn.SeqCounter {
-				pn.SeqCounter = seq + 1
+			if !snap.ExactSeq {
+				if seq, hasSeq := parseTrailingSeq10(bn); hasSeq && seq+1 > pn.SeqCounter {
+					pn.SeqCounter = seq + 1
+				}
 			}
 		}
 	}
 	for _, n := range t.nodes {
 		n.Stat.NumChildren = int32(len(n.Children))
-		if n.Stat.Cversion > n.SeqCounter {
+		if !snap.ExactSeq && n.Stat.Cversion > n.SeqCounter {
 			n.SeqCounter = n.Stat.Cversion
 		}
 	}
@@ -400,6 +497,7 @@ func (t *Tree) applyImportBatchLocked(batch ImportBatch) {
 	if batch.MaxZxid > t.zxid {
 		t.zxid = batch.MaxZxid
 	}
+	t.recomputeStateHashLocked()
 }
 
 func (t *Tree) ensureParentsLocked(path string) {
@@ -702,6 +800,7 @@ type undoEntry struct {
 	prevNode      *ZNode
 	prevBytes     int64
 	prevEph       int64
+	prevStateHash [32]byte
 	ephSessionID  int64
 	ephAdded      bool
 	ephRemoved    bool
@@ -735,13 +834,15 @@ func (t *Tree) Apply(zxid, tsMs int64, mut Mutation) (Response, []WatchTrigger) 
 
 	case MutSessionCreate:
 		if _, exists := t.sessions[mut.SessionID]; !exists {
-			t.sessions[mut.SessionID] = &SessionRecord{
+			sr := &SessionRecord{
 				ID:         mut.SessionID,
 				TimeoutMs:  mut.TimeoutMs,
 				Password:   mut.Password,
 				CreatedMs:  tsMs,
 				Ephemerals: make(map[string]struct{}),
 			}
+			t.sessions[mut.SessionID] = sr
+			xorHash(&t.stateHash, hashSession(sr))
 		}
 		return Response{Zxid: t.zxid, Err: ErrZOK}, nil
 
@@ -784,6 +885,7 @@ func (t *Tree) expireSessionLocked(zxid, sessionID int64) []WatchTrigger {
 		ephs = append(ephs, p)
 	}
 	sort.Strings(ephs)
+	xorHash(&t.stateHash, hashSession(sess))
 	delete(t.sessions, sessionID)
 
 	var triggers []WatchTrigger
@@ -794,13 +896,16 @@ func (t *Tree) expireSessionLocked(zxid, sessionID int64) []WatchTrigger {
 		}
 		par := parentPath(p)
 		if pn, ok := t.nodes[par]; ok {
+			xorHash(&t.stateHash, hashZNode(pn))
 			delete(pn.Children, baseName(p))
 			pn.Stat.NumChildren = int32(len(pn.Children))
 			pn.Stat.Cversion++
 			pn.Stat.Pzxid = zxid
+			xorHash(&t.stateHash, hashZNode(pn))
 		}
 		t.approxBytes -= int64(len(p) + len(n.Data))
 		t.ephemerals--
+		xorHash(&t.stateHash, hashZNode(n))
 		delete(t.nodes, p)
 		triggers = append(triggers,
 			WatchTrigger{Path: p, Type: EventDeleted},
@@ -860,6 +965,7 @@ func (t *Tree) rollbackLocked(undo []undoEntry) {
 		}
 		t.approxBytes = u.prevBytes
 		t.ephemerals = u.prevEph
+		t.stateHash = u.prevStateHash
 		if u.ephSessionID != 0 {
 			if sess, ok := t.sessions[u.ephSessionID]; ok {
 				if u.ephAdded {
@@ -879,11 +985,12 @@ func (t *Tree) recordUndo(undo *[]undoEntry, path string) {
 	}
 	prev, had := t.nodes[path]
 	*undo = append(*undo, undoEntry{
-		path:      path,
-		hadPrev:   had,
-		prevNode:  prev.clone(),
-		prevBytes: t.approxBytes,
-		prevEph:   t.ephemerals,
+		path:          path,
+		hadPrev:       had,
+		prevNode:      prev.clone(),
+		prevBytes:     t.approxBytes,
+		prevEph:       t.ephemerals,
+		prevStateHash: t.stateHash,
 	})
 }
 
@@ -983,14 +1090,21 @@ func (t *Tree) applyCreateLocked(zxid, tsMs, sessionID int64, req Request, undo 
 		return resp, nil
 	}
 
-	if req.IsEphemeral() && sessionID == 0 {
-		resp.Err = ErrZSessionExpired
-		return resp, nil
+	if req.IsEphemeral() {
+		if sessionID == 0 {
+			resp.Err = ErrZSessionExpired
+			return resp, nil
+		}
+		if _, ok := t.sessions[sessionID]; !ok {
+			resp.Err = ErrZSessionExpired
+			return resp, nil
+		}
 	}
 
 	t.recordUndo(undo, par)
 	t.recordUndo(undo, finalPath)
 
+	xorHash(&t.stateHash, hashZNode(parentNode))
 	parentNode.SeqCounter++
 	if parentNode.Children == nil {
 		parentNode.Children = make(map[string]struct{})
@@ -999,6 +1113,7 @@ func (t *Tree) applyCreateLocked(zxid, tsMs, sessionID int64, req Request, undo 
 	parentNode.Stat.NumChildren = int32(len(parentNode.Children))
 	parentNode.Stat.Cversion++
 	parentNode.Stat.Pzxid = zxid
+	xorHash(&t.stateHash, hashZNode(parentNode))
 
 	acls := req.ACLs
 	if len(acls) == 0 {
@@ -1024,13 +1139,15 @@ func (t *Tree) applyCreateLocked(zxid, tsMs, sessionID int64, req Request, undo 
 		NumChildren:    0,
 		Pzxid:          zxid,
 	}
-	t.nodes[finalPath] = &ZNode{
+	newNode := &ZNode{
 		Path:     finalPath,
 		Data:     dataCopy,
 		ACLs:     acls,
 		Stat:     st,
 		Children: make(map[string]struct{}),
 	}
+	t.nodes[finalPath] = newNode
+	xorHash(&t.stateHash, hashZNode(newNode))
 	t.approxBytes += int64(len(finalPath) + len(dataCopy))
 	if ephOwner != 0 {
 		t.ephemerals++
@@ -1082,10 +1199,12 @@ func (t *Tree) applyRemoveLocked(zxid int64, req Request, undo *[]undoEntry) (Re
 	t.recordUndo(undo, path)
 
 	if pn, ok := t.nodes[par]; ok {
+		xorHash(&t.stateHash, hashZNode(pn))
 		delete(pn.Children, baseName(path))
 		pn.Stat.NumChildren = int32(len(pn.Children))
 		pn.Stat.Cversion++
 		pn.Stat.Pzxid = zxid
+		xorHash(&t.stateHash, hashZNode(pn))
 	}
 	t.approxBytes -= int64(len(path) + len(n.Data))
 	if n.Stat.EphemeralOwner != 0 {
@@ -1098,6 +1217,7 @@ func (t *Tree) applyRemoveLocked(zxid int64, req Request, undo *[]undoEntry) (Re
 			}
 		}
 	}
+	xorHash(&t.stateHash, hashZNode(n))
 	delete(t.nodes, path)
 
 	resp.Err = ErrZOK
@@ -1175,12 +1295,14 @@ func (t *Tree) applySetLocked(zxid, tsMs int64, req Request, undo *[]undoEntry) 
 	}
 
 	t.recordUndo(undo, path)
+	xorHash(&t.stateHash, hashZNode(n))
 	t.approxBytes += int64(len(req.Data)) - int64(len(n.Data))
 	n.Data = append([]byte(nil), req.Data...)
 	n.Stat.Mzxid = zxid
 	n.Stat.Mtime = tsMs
 	n.Stat.Version++
 	n.Stat.DataLength = int32(len(n.Data))
+	xorHash(&t.stateHash, hashZNode(n))
 
 	resp.Err = ErrZOK
 	resp.Stat = n.Stat
@@ -1204,10 +1326,12 @@ func (t *Tree) applySetACLLocked(zxid int64, req Request, undo *[]undoEntry) (Re
 		return resp, nil
 	}
 	t.recordUndo(undo, path)
+	xorHash(&t.stateHash, hashZNode(n))
 	if len(req.ACLs) > 0 {
 		n.ACLs = append([]ACL(nil), req.ACLs...)
 	}
 	n.Stat.Aversion++
+	xorHash(&t.stateHash, hashZNode(n))
 	resp.Err = ErrZOK
 	resp.Stat = n.Stat
 	return resp, nil
