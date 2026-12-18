@@ -337,6 +337,7 @@ type Engine struct {
 	epoch            uint64
 	height           uint64
 	lastHash         [32]byte
+	lastStateHash    [32]byte
 	leaderID         string
 	lastLeaderPing   time.Time
 	lastLeaderHeight uint64
@@ -484,6 +485,7 @@ func NewEngine(cfg EngineConfig) (*Engine, error) {
 		epoch:            epoch,
 		height:           height,
 		lastHash:         lastHash,
+		lastStateHash:    tree.StateHash(),
 		heightWaitCh:     make(chan struct{}),
 		logBaseHeight:    logBaseHeight,
 		logEntries:       replayed,
@@ -587,7 +589,7 @@ type StatusSnapshot struct {
 func (e *Engine) Status() StatusSnapshot {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
-	sh := e.tree.StateHash()
+	sh := e.lastStateHash
 	return StatusSnapshot{
 		NodeID:        e.cfg.NodeID,
 		LeaderID:      e.leaderID,
@@ -937,6 +939,7 @@ func (e *Engine) applyCommitted(entry CommittedEntry, isLeader bool) (Response, 
 	e.mu.Lock()
 	e.height = entry.Height
 	e.lastHash = entry.Cert.ValueHash
+	e.lastStateHash = postHash
 	e.logEntries = append(e.logEntries, entry)
 	e.walSinceCompact++
 	if len(e.logEntries) > maxRetainedLogEntries {
@@ -1451,10 +1454,10 @@ func (e *Engine) handleZAPHeartbeat(_ context.Context, _ string, msg *zap.Messag
 	}
 	curH := e.height
 	curEp := e.epoch
+	localSH := e.lastStateHash
 	e.mu.Unlock()
 	e.quorumHealthy.Store(true)
 
-	localSH := e.tree.StateHash()
 	if req.Height > curH {
 		go func(pid string) { _ = e.syncFromPeer(e.ctx, pid) }(req.LeaderID)
 	} else if req.Height == curH && req.StateHash != ([32]byte{}) && req.StateHash != localSH {
@@ -1475,6 +1478,7 @@ func (e *Engine) handleZAPReadIndex(_ context.Context, _ string, _ *zap.Message)
 	isLeader := lid == e.cfg.NodeID
 	curEp := e.epoch
 	curH := e.height
+	curSH := e.lastStateHash
 	e.mu.RUnlock()
 	if !isLeader {
 		return encodeZAPJSON(ZAPOpReadIndex, readIndexResp{OK: false, LeaderID: lid, Epoch: curEp, Height: curH})
@@ -1484,7 +1488,7 @@ func (e *Engine) handleZAPReadIndex(_ context.Context, _ string, _ *zap.Message)
 		LeaderID:  e.cfg.NodeID,
 		Epoch:     curEp,
 		Height:    curH,
-		StateHash: e.tree.StateHash(),
+		StateHash: curSH,
 	})
 }
 
@@ -1550,11 +1554,12 @@ func (e *Engine) EnsureLinearizableRead(ctx context.Context) error {
 	for {
 		e.mu.RLock()
 		curH := e.height
+		curSH := e.lastStateHash
 		waitCh := e.heightWaitCh
 		e.mu.RUnlock()
 
 		if curH >= targetH {
-			if curH == targetH && targetSH != ([32]byte{}) && e.tree.StateHash() != targetSH {
+			if curH == targetH && targetSH != ([32]byte{}) && curSH != targetSH {
 				if serr := e.syncFromPeerForce(ctx, lid); serr != nil {
 					return serr
 				}
@@ -1647,7 +1652,7 @@ func (e *Engine) sendHeartbeats() {
 		LeaderID:  e.cfg.NodeID,
 		Epoch:     e.epoch,
 		Height:    e.height,
-		StateHash: e.tree.StateHash(),
+		StateHash: e.lastStateHash,
 	}
 	e.mu.RUnlock()
 
@@ -1876,6 +1881,7 @@ func (e *Engine) syncFromPeerInternal(ctx context.Context, peerID string, forceS
 
 			e.applyMu.Lock()
 			e.tree.ImportSnapshot(fullSnap)
+			snapSH := e.tree.StateHash()
 			var sealedSeq uint64
 			if e.wal != nil {
 				sealedSeq, _ = e.wal.rotate()
@@ -1883,6 +1889,7 @@ func (e *Engine) syncFromPeerInternal(ctx context.Context, peerID string, forceS
 			e.mu.Lock()
 			e.height = fullSnap.LastHeight
 			e.lastHash = fullSnap.LastHash
+			e.lastStateHash = snapSH
 			e.logBaseHeight = fullSnap.LastHeight
 			e.logEntries = nil
 			e.walSinceCompact = 0
