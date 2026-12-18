@@ -7,6 +7,8 @@ package quasarkeeper
 
 import (
 	"bufio"
+	"bytes"
+	"compress/gzip"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -109,7 +111,17 @@ func (w *walStore) saveSnapshot(snap TreeSnapshot) error {
 	if err != nil {
 		return err
 	}
-	if _, err := f.Write(raw); err != nil {
+	gw, err := gzip.NewWriterLevel(f, gzip.BestSpeed)
+	if err != nil {
+		_ = f.Close()
+		return err
+	}
+	if _, err := gw.Write(raw); err != nil {
+		_ = gw.Close()
+		_ = f.Close()
+		return err
+	}
+	if err := gw.Close(); err != nil {
 		_ = f.Close()
 		return err
 	}
@@ -147,7 +159,19 @@ func (w *walStore) load() (*TreeSnapshot, []CommittedEntry, error) {
 	var snap *TreeSnapshot
 	snapPath := filepath.Join(w.dir, snapFileName)
 	if raw, err := os.ReadFile(snapPath); err == nil && len(raw) > 0 {
-		s, uerr := UnmarshalSnapshotJSON(raw)
+		decoded := raw
+		if len(raw) >= 2 && raw[0] == 0x1f && raw[1] == 0x8b {
+			gr, gerr := gzip.NewReader(bytes.NewReader(raw))
+			if gerr != nil {
+				return nil, nil, fmt.Errorf("quasarkeeper: gunzip snapshot %q: %w", snapPath, gerr)
+			}
+			decoded, gerr = io.ReadAll(gr)
+			_ = gr.Close()
+			if gerr != nil {
+				return nil, nil, fmt.Errorf("quasarkeeper: read gunzipped snapshot %q: %w", snapPath, gerr)
+			}
+		}
+		s, uerr := UnmarshalSnapshotJSON(decoded)
 		if uerr != nil {
 			return nil, nil, fmt.Errorf("quasarkeeper: corrupt snapshot %q: %w", snapPath, uerr)
 		}
