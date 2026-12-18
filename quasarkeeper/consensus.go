@@ -1291,23 +1291,28 @@ func (e *Engine) handleZAPHeartbeat(_ context.Context, _ string, msg *zap.Messag
 		return encodeZAPJSON(ZAPOpHeartbeat, heartbeatResp{OK: false})
 	}
 	e.mu.Lock()
-	if req.Epoch < e.epoch {
+	// Reject stale-epoch leaders ONLY if our local height is >= theirs; never
+	// disrupt a strictly ahead leader due to a stale failed local election bump.
+	if req.Epoch < e.epoch && req.Height <= e.height {
 		curEp := e.epoch
 		curH := e.height
 		e.mu.Unlock()
 		return encodeZAPJSON(ZAPOpHeartbeat, heartbeatResp{OK: false, Epoch: curEp, Height: curH})
 	}
-	e.epoch = req.Epoch
+	if req.Epoch > e.epoch {
+		e.epoch = req.Epoch
+	}
 	e.leaderID = req.LeaderID
 	e.lastLeaderPing = time.Now()
 	curH := e.height
+	curEp := e.epoch
 	e.mu.Unlock()
 	e.quorumHealthy.Store(true)
 
 	if req.Height > curH {
-		go func() { _ = e.syncFromPeer(e.ctx, req.LeaderID) }()
+		go func(pid string) { _ = e.syncFromPeer(e.ctx, pid) }(req.LeaderID)
 	}
-	return encodeZAPJSON(ZAPOpHeartbeat, heartbeatResp{OK: true, Epoch: req.Epoch, Height: curH})
+	return encodeZAPJSON(ZAPOpHeartbeat, heartbeatResp{OK: true, Epoch: curEp, Height: curH})
 }
 
 func (e *Engine) handleZAPSessionTouch(_ context.Context, _ string, msg *zap.Message) (*zap.Message, error) {
@@ -1365,7 +1370,7 @@ func (e *Engine) consensusLoop() {
 
 			if isLeader {
 				e.sendHeartbeats()
-			} else if time.Since(lastPing) > e.cfg.ElectionTimeout+time.Duration(rank)*120*time.Millisecond {
+			} else if !e.syncInFlight.Load() && time.Since(lastPing) > e.cfg.ElectionTimeout+time.Duration(rank)*120*time.Millisecond {
 				_ = e.tryElect(e.ctx)
 			}
 		}
@@ -1594,10 +1599,29 @@ func (e *Engine) syncFromPeer(ctx context.Context, peerID string) error {
 			continue
 		}
 
-		for _, ent := range resp.Entries {
-			if err := e.VerifyCert(ent); err != nil {
-				return err
+		// Verify all Quasar PQ certificates in the sync batch in parallel across CPU cores.
+		if len(resp.Entries) > 0 {
+			verErrs := make([]error, len(resp.Entries))
+			var vwg sync.WaitGroup
+			sem := make(chan struct{}, 8)
+			for idx := range resp.Entries {
+				vwg.Add(1)
+				sem <- struct{}{}
+				go func(i int) {
+					defer vwg.Done()
+					defer func() { <-sem }()
+					verErrs[i] = e.VerifyCert(resp.Entries[i])
+				}(idx)
 			}
+			vwg.Wait()
+			for _, verr := range verErrs {
+				if verr != nil {
+					return verr
+				}
+			}
+		}
+
+		for _, ent := range resp.Entries {
 			e.mu.RLock()
 			curH := e.height
 			e.mu.RUnlock()
