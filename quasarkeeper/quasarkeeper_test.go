@@ -271,7 +271,7 @@ func sendFourLetterWord(t *testing.T, addr, cmd string) string {
 	return string(raw)
 }
 
-func reserveLoopbackPort(t *testing.T) string {
+func reserveLoopbackPort(t testing.TB) string {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -1128,12 +1128,18 @@ func TestThreeNodeDeterminismFuzzAndFailClosedResync(t *testing.T) {
 	// Inject local state corruption on a follower at the SAME height and verify
 	// fail-closed StateHash detection automatically triggers snapshot resync and heals it!
 	followerIdx := (leaderIdx + 1) % 3
-	servers[followerIdx].Engine().Tree().Apply(
-		servers[followerIdx].Engine().Tree().Zxid(),
+	fEng := servers[followerIdx].Engine()
+	fEng.applyMu.Lock()
+	fEng.Tree().Apply(
+		fEng.Tree().Zxid(),
 		time.Now().UnixMilli(),
 		Mutation{Kind: MutRequest, Request: &Request{Op: OpCreate, Path: "/fuzz/corrupt-injected", Data: []byte("bad")}},
 	)
-	if servers[followerIdx].Engine().Status().StateHash == servers[leaderIdx].Engine().Status().StateHash {
+	fEng.mu.Lock()
+	fEng.lastStateHash = fEng.Tree().StateHash()
+	fEng.mu.Unlock()
+	fEng.applyMu.Unlock()
+	if fEng.Status().StateHash == servers[leaderIdx].Engine().Status().StateHash {
 		t.Fatal("expected corrupted follower StateHash to differ from leader")
 	}
 
