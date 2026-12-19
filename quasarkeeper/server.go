@@ -83,7 +83,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 
 	// Derive a unique positive 16-bit node prefix for session IDs from rank.
 	var rank uint64 = 1
-	for i, id := range eng.valOrder {
+	for i, id := range eng.ValOrder() {
 		if id == cfg.Engine.NodeID {
 			rank = uint64(i + 1)
 			break

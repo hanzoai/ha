@@ -182,6 +182,7 @@ func runServer(args []string) {
 			os.Exit(1)
 		}
 		srv.Engine().Tree().ImportSnapshot(snap)
+		srv.Engine().Core().RefreshStateHash()
 		logger.Info("imported znode snapshot", "path", *importFile, "znodes", len(snap.Nodes), "zxid", snap.Zxid)
 	}
 

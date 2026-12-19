@@ -7,6 +7,7 @@ require (
 	go.etcd.io/etcd/client/v3 v3.5.17
 	lux.network/consensus v1.36.100
 	lux.network/crypto v1.20.18
+	lux.network/zap v1.2.14
 )
 
 require (
@@ -90,5 +91,4 @@ require (
 	lux.network/pulsar v1.9.8 // indirect
 	lux.network/sampler v1.2.1 // indirect
 	lux.network/threshold v1.12.19 // indirect
-	lux.network/zap v1.2.13 // indirect
 )

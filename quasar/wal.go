@@ -3,14 +3,13 @@
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 
-package quasarkeeper
+package quasar
 
 import (
 	"bufio"
 	"bytes"
 	"compress/gzip"
 	"encoding/binary"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"hash/crc32"
@@ -25,47 +24,53 @@ import (
 )
 
 const (
-	walFileName   = "quasarkeeper.wal"
-	walSegPrefix  = "quasarkeeper.wal."
-	snapFileName  = "quasarkeeper.snap"
-	walMagic      = uint32(0x514B574C) // "QKWL"
+	walSegPrefix   = "quasar.wal."
+	snapFileName   = "quasar.snap"
+	walMagic       = uint32(0x5153574C) // "QSWL"
+	maxWALFrameLen = 64 * 1024 * 1024
 )
 
-// walStore persists Quasar-finalized entries in CRC32-framed segmented WAL files
-// with periodic group-commit fsync (10ms) and lossless snapshot compaction.
-// Active WAL segments are NEVER truncated in place: compaction rotates to a new
-// segment atomically with snapshot capture and deletes only sealed segments
+// walStore persists Quasar-finalized entries in CRC32-framed binary segmented
+// WAL files with pooled write buffers, periodic group-commit fsync, and
+// lossless snapshot compaction via atomic segment rotation.
+//
+// Active WAL segments are NEVER truncated in place: compaction rotates to a
+// fresh segment atomically under applyMu and deletes only sealed segments
 // strictly covered by the durably renamed snapshot.
 type walStore struct {
-	mu      sync.Mutex
-	snapMu  sync.Mutex // serializes snapshot writes/renames without blocking WAL appends
-	dir     string
-	file    *os.File
-	segSeq  uint64
-	entries uint64
-	dirty   bool
-	stopCh  chan struct{}
-	doneCh  chan struct{}
+	mu           sync.Mutex
+	syncMu       sync.Mutex // serializes f.Sync() and file rotation without blocking append()
+	snapMu       sync.Mutex
+	dir          string
+	file         *os.File
+	segSeq       uint64
+	entries      uint64
+	dirty        bool
+	syncInterval time.Duration
+	stopCh       chan struct{}
+	doneCh       chan struct{}
 }
 
 func walSegmentPath(dir string, seq uint64) string {
 	return filepath.Join(dir, fmt.Sprintf("%s%016d", walSegPrefix, seq))
 }
 
-func openWAL(dir string) (*walStore, error) {
+func openWAL(dir string, syncInterval time.Duration) (*walStore, error) {
 	if dir == "" {
 		return nil, nil
 	}
+	if syncInterval <= 0 {
+		syncInterval = 10 * time.Millisecond
+	}
 	if err := os.MkdirAll(dir, 0o750); err != nil {
-		return nil, fmt.Errorf("quasarkeeper: mkdir data dir %q: %w", dir, err)
+		return nil, fmt.Errorf("quasar: mkdir data dir %q: %w", dir, err)
 	}
 	w := &walStore{
-		dir:    dir,
-		stopCh: make(chan struct{}),
-		doneCh: make(chan struct{}),
+		dir:          dir,
+		syncInterval: syncInterval,
+		stopCh:       make(chan struct{}),
+		doneCh:       make(chan struct{}),
 	}
-	// Determine next segment sequence without opening/truncating existing segments;
-	// load() will replay any existing files and open the active segment.
 	segs := w.listSegmentsLocked()
 	nextSeq := uint64(1)
 	if len(segs) > 0 {
@@ -73,7 +78,7 @@ func openWAL(dir string) (*walStore, error) {
 	}
 	f, err := os.OpenFile(walSegmentPath(dir, nextSeq), os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o640)
 	if err != nil {
-		return nil, fmt.Errorf("quasarkeeper: open wal segment: %w", err)
+		return nil, fmt.Errorf("quasar: open wal segment: %w", err)
 	}
 	w.file = f
 	w.segSeq = nextSeq
@@ -82,9 +87,8 @@ func openWAL(dir string) (*walStore, error) {
 }
 
 type walSegInfo struct {
-	path   string
-	seq    uint64
-	legacy bool
+	path string
+	seq  uint64
 }
 
 func (w *walStore) listSegmentsLocked() []walSegInfo {
@@ -98,10 +102,6 @@ func (w *walStore) listSegmentsLocked() []walSegInfo {
 			continue
 		}
 		name := de.Name()
-		if name == walFileName {
-			out = append(out, walSegInfo{path: filepath.Join(w.dir, name), seq: 0, legacy: true})
-			continue
-		}
 		if strings.HasPrefix(name, walSegPrefix) {
 			suffix := strings.TrimPrefix(name, walSegPrefix)
 			seq, perr := strconv.ParseUint(suffix, 10, 64)
@@ -110,30 +110,29 @@ func (w *walStore) listSegmentsLocked() []walSegInfo {
 			}
 		}
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].legacy != out[j].legacy {
-			return out[i].legacy // replay legacy single WAL first
-		}
-		return out[i].seq < out[j].seq
-	})
+	sort.Slice(out, func(i, j int) bool { return out[i].seq < out[j].seq })
 	return out
 }
 
 func (w *walStore) syncLoop() {
 	defer close(w.doneCh)
-	ticker := time.NewTicker(10 * time.Millisecond)
+	ticker := time.NewTicker(w.syncInterval)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-w.stopCh:
 			return
 		case <-ticker.C:
+			w.syncMu.Lock()
 			w.mu.Lock()
-			if w.file != nil && w.dirty {
-				_ = w.file.Sync()
-				w.dirty = false
-			}
+			f := w.file
+			dirty := w.dirty
+			w.dirty = false
 			w.mu.Unlock()
+			if f != nil && dirty {
+				_ = f.Sync()
+			}
+			w.syncMu.Unlock()
 		}
 	}
 }
@@ -163,27 +162,27 @@ func (w *walStore) close() error {
 	return err
 }
 
-func (w *walStore) append(entry CommittedEntry) error {
+func (w *walStore) append(entry *CommittedEntry) error {
 	if w == nil {
 		return nil
 	}
-	raw, err := json.Marshal(entry)
-	if err != nil {
-		return fmt.Errorf("quasarkeeper: marshal wal entry: %w", err)
-	}
-	var hdr [12]byte
-	binary.BigEndian.PutUint32(hdr[0:4], walMagic)
-	binary.BigEndian.PutUint32(hdr[4:8], uint32(len(raw)))
-	binary.BigEndian.PutUint32(hdr[8:12], crc32.ChecksumIEEE(raw))
+	bp := getFrameBuf(4096)
+	defer putFrameBuf(bp)
 
-	buf := make([]byte, 12+len(raw))
-	copy(buf[0:12], hdr[:])
-	copy(buf[12:], raw)
+	buf := *bp
+	// Reserve 12-byte header: [magic:4][len:4][crc32:4]
+	buf = append(buf, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+	buf = appendCommittedEntry(buf, entry)
+	payload := buf[12:]
+	binary.BigEndian.PutUint32(buf[0:4], walMagic)
+	binary.BigEndian.PutUint32(buf[4:8], uint32(len(payload)))
+	binary.BigEndian.PutUint32(buf[8:12], crc32.ChecksumIEEE(payload))
+	*bp = buf
 
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.file == nil {
-		return errors.New("quasarkeeper: wal closed")
+		return errors.New("quasar: wal closed")
 	}
 	if _, err := w.file.Write(buf); err != nil {
 		return err
@@ -193,21 +192,18 @@ func (w *walStore) append(entry CommittedEntry) error {
 	return nil
 }
 
-// rotate seals the current WAL segment and opens the next segment so subsequent
-// commits are appended to a fresh file while a snapshot covering up through the
-// sealed segment is encoded and persisted asynchronously.
+// rotate seals the active WAL segment and opens a fresh segment so concurrent
+// post-snapshot commits are never truncated or lost.
 func (w *walStore) rotate() (uint64, error) {
 	if w == nil {
 		return 0, nil
 	}
+	w.syncMu.Lock()
+	defer w.syncMu.Unlock()
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	return w.rotateLocked()
-}
-
-func (w *walStore) rotateLocked() (uint64, error) {
 	if w.file == nil {
-		return 0, errors.New("quasarkeeper: wal closed")
+		return 0, errors.New("quasar: wal closed")
 	}
 	if w.dirty {
 		_ = w.file.Sync()
@@ -217,7 +213,7 @@ func (w *walStore) rotateLocked() (uint64, error) {
 	nextSeq := sealedSeq + 1
 	nf, err := os.OpenFile(walSegmentPath(w.dir, nextSeq), os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o640)
 	if err != nil {
-		return 0, fmt.Errorf("quasarkeeper: rotate wal segment %d: %w", nextSeq, err)
+		return 0, fmt.Errorf("quasar: rotate wal segment %d: %w", nextSeq, err)
 	}
 	_ = w.file.Close()
 	w.file = nf
@@ -227,9 +223,8 @@ func (w *walStore) rotateLocked() (uint64, error) {
 }
 
 // saveSnapshot persists snap atomically (gzipped temp file + fsync + rename)
-// and deletes ONLY sealed WAL segments <= sealedSeq. If sealedSeq == 0, it
-// rotates the active segment atomically first so post-snapshot writes are never lost.
-func (w *walStore) saveSnapshot(snap TreeSnapshot, sealedSeq uint64) error {
+// and deletes ONLY sealed WAL segments strictly <= sealedSeq < activeSeq.
+func (w *walStore) saveSnapshot(snap SnapshotMeta, sealedSeq uint64) error {
 	if w == nil {
 		return nil
 	}
@@ -241,10 +236,7 @@ func (w *walStore) saveSnapshot(snap TreeSnapshot, sealedSeq uint64) error {
 		}
 	}
 
-	raw, err := MarshalSnapshotJSON(snap)
-	if err != nil {
-		return err
-	}
+	raw := encodeSnapshotMeta(&snap)
 
 	w.snapMu.Lock()
 	defer w.snapMu.Unlock()
@@ -284,45 +276,43 @@ func (w *walStore) saveSnapshot(snap TreeSnapshot, sealedSeq uint64) error {
 		_ = df.Close()
 	}
 
-	// Remove ONLY old segments strictly <= sealedSeq; active segment (> sealedSeq)
-	// stays completely untouched so concurrent appends are NEVER lost.
 	w.mu.Lock()
 	segs := w.listSegmentsLocked()
 	activeSeq := w.segSeq
 	w.mu.Unlock()
 	for _, seg := range segs {
-		if seg.legacy || (seg.seq <= sealedSeq && seg.seq < activeSeq) {
+		if seg.seq <= sealedSeq && seg.seq < activeSeq {
 			_ = os.Remove(seg.path)
 		}
 	}
 	return nil
 }
 
-func (w *walStore) load() (*TreeSnapshot, []CommittedEntry, error) {
+func (w *walStore) load() (*SnapshotMeta, []CommittedEntry, error) {
 	if w == nil {
 		return nil, nil, nil
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
-	var snap *TreeSnapshot
+	var snap *SnapshotMeta
 	snapPath := filepath.Join(w.dir, snapFileName)
 	if raw, err := os.ReadFile(snapPath); err == nil && len(raw) > 0 {
 		decoded := raw
 		if len(raw) >= 2 && raw[0] == 0x1f && raw[1] == 0x8b {
 			gr, gerr := gzip.NewReader(bytes.NewReader(raw))
 			if gerr != nil {
-				return nil, nil, fmt.Errorf("quasarkeeper: gunzip snapshot %q: %w", snapPath, gerr)
+				return nil, nil, fmt.Errorf("quasar: gunzip snapshot %q: %w", snapPath, gerr)
 			}
 			decoded, gerr = io.ReadAll(gr)
 			_ = gr.Close()
 			if gerr != nil {
-				return nil, nil, fmt.Errorf("quasarkeeper: read gunzipped snapshot %q: %w", snapPath, gerr)
+				return nil, nil, fmt.Errorf("quasar: read gunzipped snapshot %q: %w", snapPath, gerr)
 			}
 		}
-		s, uerr := UnmarshalSnapshotJSON(decoded)
+		s, uerr := decodeSnapshotMeta(decoded)
 		if uerr != nil {
-			return nil, nil, fmt.Errorf("quasarkeeper: corrupt snapshot %q: %w", snapPath, uerr)
+			return nil, nil, fmt.Errorf("quasar: corrupt snapshot %q: %w", snapPath, uerr)
 		}
 		snap = &s
 	} else if err != nil && !os.IsNotExist(err) {
@@ -352,20 +342,20 @@ func readWALFile(path string) ([]CommittedEntry, error) {
 	}
 	defer rf.Close()
 
-	br := bufio.NewReader(rf)
+	br := bufio.NewReaderSize(rf, 64*1024)
 	var entries []CommittedEntry
 	var hdr [12]byte
 	for {
 		if _, err := io.ReadFull(br, hdr[:]); err != nil {
 			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-				break // Clean EOF or torn tail record after crash.
+				break
 			}
 			return nil, err
 		}
 		magic := binary.BigEndian.Uint32(hdr[0:4])
 		length := binary.BigEndian.Uint32(hdr[4:8])
 		wantCRC := binary.BigEndian.Uint32(hdr[8:12])
-		if magic != walMagic || length > uint32(MaxFrameSize) {
+		if magic != walMagic || length > maxWALFrameLen {
 			break // Ignore corrupt tail after power loss.
 		}
 		payload := make([]byte, length)
@@ -375,9 +365,10 @@ func readWALFile(path string) ([]CommittedEntry, error) {
 		if crc32.ChecksumIEEE(payload) != wantCRC {
 			break
 		}
-		var entry CommittedEntry
-		if err := json.Unmarshal(payload, &entry); err != nil {
-			return nil, fmt.Errorf("quasarkeeper: decode wal entry %q: %w", path, err)
+		r := binReader{b: payload}
+		entry, err := readCommittedEntry(&r)
+		if err != nil {
+			return nil, fmt.Errorf("quasar: decode wal entry %q: %w", path, err)
 		}
 		entries = append(entries, entry)
 	}

@@ -283,5 +283,5 @@ lux.network/sampler v1.2.1 h1:sUsGsHfb12yRnyxR3QvLwEA941lIEcQel/xSFsOAO5U=
 lux.network/sampler v1.2.1/go.mod h1:yIt3TB03g91eMzPtpKY3qUJ9BoSEMYyBkl7wU4kgD54=
 lux.network/threshold v1.12.19 h1:5vcpX5dFY4gzhDIBpbcAWeyNeta28I4BYJni9XBH6ts=
 lux.network/threshold v1.12.19/go.mod h1:MZ5ywrCK1xkYQZYxcp/tVkZrRyLCGlrAQEZmZrqwqwc=
-lux.network/zap v1.2.13 h1:tyGEyHuBKHD7vK1wbShD7ZkT10Fz5A2hwngI78Yo35M=
-lux.network/zap v1.2.13/go.mod h1:ZKuGC2mKq//a8CWZcgI2hRGQ6Wibi9u4AHQxt4h8vfw=
+lux.network/zap v1.2.14 h1:KC5KjpBn65RgE0VPc9EgRB77PPg6Kcdnvv8yBHP2SJU=
+lux.network/zap v1.2.14/go.mod h1:ZKuGC2mKq//a8CWZcgI2hRGQ6Wibi9u4AHQxt4h8vfw=

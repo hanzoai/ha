@@ -352,7 +352,7 @@ func startThreeNodePurePQCluster(t *testing.T, withDataDir bool) ([]*Server, []*
 	defer cancel()
 	for _, srv := range servers {
 		if _, err := srv.Engine().WaitForLeader(ctx); err != nil {
-			t.Fatalf("node %s failed to elect Quasar leader: %v", srv.Engine().cfg.NodeID, err)
+			t.Fatalf("node %s failed to elect Quasar leader: %v", srv.Engine().Status().NodeID, err)
 		}
 	}
 	return servers, keys, vals, pki
@@ -630,9 +630,10 @@ func TestQuasarCertVerificationRejectsTampering(t *testing.T) {
 		t.Fatalf("Submit failed: %v", err)
 	}
 
-	eng.mu.RLock()
-	entry := eng.logEntries[len(eng.logEntries)-1]
-	eng.mu.RUnlock()
+	entry, ok := eng.LastCommittedEntry()
+	if !ok {
+		t.Fatal("expected committed entry in engine log")
+	}
 
 	if err := eng.VerifyCert(entry); err != nil {
 		t.Fatalf("valid QuasarCert failed verification: %v", err)
@@ -1128,18 +1129,13 @@ func TestThreeNodeDeterminismFuzzAndFailClosedResync(t *testing.T) {
 	// Inject local state corruption on a follower at the SAME height and verify
 	// fail-closed StateHash detection automatically triggers snapshot resync and heals it!
 	followerIdx := (leaderIdx + 1) % 3
-	fEng := servers[followerIdx].Engine()
-	fEng.applyMu.Lock()
-	fEng.Tree().Apply(
-		fEng.Tree().Zxid(),
+	servers[followerIdx].Engine().Tree().Apply(
+		servers[followerIdx].Engine().Tree().Zxid(),
 		time.Now().UnixMilli(),
 		Mutation{Kind: MutRequest, Request: &Request{Op: OpCreate, Path: "/fuzz/corrupt-injected", Data: []byte("bad")}},
 	)
-	fEng.mu.Lock()
-	fEng.lastStateHash = fEng.Tree().StateHash()
-	fEng.mu.Unlock()
-	fEng.applyMu.Unlock()
-	if fEng.Status().StateHash == servers[leaderIdx].Engine().Status().StateHash {
+	servers[followerIdx].Engine().Core().RefreshStateHash()
+	if servers[followerIdx].Engine().Status().StateHash == servers[leaderIdx].Engine().Status().StateHash {
 		t.Fatal("expected corrupted follower StateHash to differ from leader")
 	}
 

@@ -1,0 +1,307 @@
+// Copyright 2025-2026 Hanzo AI Inc. All Rights Reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+
+package quasar
+
+import (
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"hash"
+	"sort"
+	"sync"
+
+	"hanzo.ai/ha/lease"
+)
+
+type leaseOpKind uint8
+
+const (
+	leaseOpCreate leaseOpKind = 1
+	leaseOpCAS    leaseOpKind = 2
+)
+
+type leaseMutation struct {
+	Op             leaseOpKind       `json:"op"`
+	Key            string            `json:"key"`
+	ExpectedModRev int64             `json:"expected_mod_rev,omitempty"`
+	Next           lease.WriterLease `json:"next"`
+}
+
+type leaseReply struct {
+	OK      bool         `json:"ok"`
+	Record  lease.Record `json:"record"`
+	ErrCode string       `json:"err_code,omitempty"`
+	ErrMsg  string       `json:"err_msg,omitempty"`
+}
+
+type leaseSnapshot struct {
+	Rev     int64                   `json:"rev"`
+	Records map[string]lease.Record `json:"records"`
+}
+
+// LeaseStateMachine is a deterministic StateMachine enforcing Hanzo HA's strict
+// monotonic writer-lease CAS invariants with an O(1) incremental SHA-256
+// multiset StateHash. Backed by Quasar, it lets sql, kv, s3, pubsub,
+// git, datastore, zt, cd, and bridge share one unified Quasar consensus core
+// with zero etcd or kine dependency.
+type LeaseStateMachine struct {
+	mu        sync.RWMutex
+	rev       int64
+	records   map[string]lease.Record
+	stateHash [32]byte
+}
+
+// NewLeaseStateMachine constructs an initialized LeaseStateMachine.
+func NewLeaseStateMachine() *LeaseStateMachine {
+	return &LeaseStateMachine{
+		records: make(map[string]lease.Record, 32),
+	}
+}
+
+// StateHash returns the O(1) incrementally maintained 32-byte digest.
+func (m *LeaseStateMachine) StateHash() [32]byte {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.stateHash
+}
+
+// GetLocal reads key directly from local state (call EnsureLinearizableRead first
+// for linearizable reads).
+func (m *LeaseStateMachine) GetLocal(key string) lease.Record {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	rec, ok := m.records[key]
+	if !ok {
+		return lease.Record{Exists: false}
+	}
+	return rec
+}
+
+// Apply executes one deterministic lease mutation and updates StateHash in O(1).
+func (m *LeaseStateMachine) Apply(entry Entry) (Result, [32]byte) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.applyOneLocked(entry.Payload), m.stateHash
+}
+
+// ApplyBatch executes a group-committed batch under a single lock acquisition.
+func (m *LeaseStateMachine) ApplyBatch(entries []Entry) ([]Result, [32]byte) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]Result, len(entries))
+	for i, ent := range entries {
+		out[i] = m.applyOneLocked(ent.Payload)
+	}
+	return out, m.stateHash
+}
+
+func (m *LeaseStateMachine) applyOneLocked(payload []byte) Result {
+	var mut leaseMutation
+	if err := json.Unmarshal(payload, &mut); err != nil {
+		return encodeLeaseReply(leaseReply{ErrCode: "invalid", ErrMsg: err.Error()})
+	}
+	if mut.Next.Epoch == 0 || mut.Next.Node == "" {
+		return encodeLeaseReply(leaseReply{ErrCode: "stale_epoch", ErrMsg: "positive epoch and node required"})
+	}
+
+	cur, exists := m.records[mut.Key]
+	switch mut.Op {
+	case leaseOpCreate:
+		if exists {
+			return encodeLeaseReply(leaseReply{OK: false, Record: cur})
+		}
+		m.rev++
+		mut.Next.Key = mut.Key
+		rec := lease.Record{Lease: mut.Next, ModRev: m.rev, Exists: true}
+		m.records[mut.Key] = rec
+		xorHash32(&m.stateHash, hashLeaseRecord(rec))
+		return encodeLeaseReply(leaseReply{OK: true, Record: rec})
+
+	case leaseOpCAS:
+		if !exists {
+			if mut.ExpectedModRev != 0 {
+				return encodeLeaseReply(leaseReply{OK: false, Record: lease.Record{Exists: false}})
+			}
+			m.rev++
+			mut.Next.Key = mut.Key
+			rec := lease.Record{Lease: mut.Next, ModRev: m.rev, Exists: true}
+			m.records[mut.Key] = rec
+			xorHash32(&m.stateHash, hashLeaseRecord(rec))
+			return encodeLeaseReply(leaseReply{OK: true, Record: rec})
+		}
+		if mut.Next.Epoch < cur.Lease.Epoch {
+			return encodeLeaseReply(leaseReply{
+				OK:      false,
+				Record:  cur,
+				ErrCode: "stale_epoch",
+				ErrMsg:  fmt.Sprintf("regressive epoch %d < %d", mut.Next.Epoch, cur.Lease.Epoch),
+			})
+		}
+		if mut.Next.Epoch == cur.Lease.Epoch && mut.Next.Node != cur.Lease.Node {
+			return encodeLeaseReply(leaseReply{
+				OK:      false,
+				Record:  cur,
+				ErrCode: "not_holder",
+				ErrMsg:  fmt.Sprintf("owner change (%s -> %s) without epoch increment", cur.Lease.Node, mut.Next.Node),
+			})
+		}
+		if cur.ModRev != mut.ExpectedModRev {
+			return encodeLeaseReply(leaseReply{OK: false, Record: cur})
+		}
+		xorHash32(&m.stateHash, hashLeaseRecord(cur))
+		m.rev++
+		mut.Next.Key = mut.Key
+		rec := lease.Record{Lease: mut.Next, ModRev: m.rev, Exists: true}
+		m.records[mut.Key] = rec
+		xorHash32(&m.stateHash, hashLeaseRecord(rec))
+		return encodeLeaseReply(leaseReply{OK: true, Record: rec})
+
+	default:
+		return encodeLeaseReply(leaseReply{ErrCode: "invalid", ErrMsg: "unknown lease op"})
+	}
+}
+
+// Snapshot returns a deterministic canonical JSON snapshot of all leases.
+func (m *LeaseStateMachine) Snapshot() ([]byte, [32]byte) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	snap := leaseSnapshot{
+		Rev:     m.rev,
+		Records: make(map[string]lease.Record, len(m.records)),
+	}
+	for k, v := range m.records {
+		snap.Records[k] = v
+	}
+	raw, _ := json.Marshal(snap)
+	return raw, m.stateHash
+}
+
+// Restore deterministically replaces all leases from data and recomputes StateHash.
+func (m *LeaseStateMachine) Restore(data []byte) ([32]byte, error) {
+	var snap leaseSnapshot
+	if len(data) > 0 {
+		if err := json.Unmarshal(data, &snap); err != nil {
+			return [32]byte{}, err
+		}
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.rev = snap.Rev
+	m.records = make(map[string]lease.Record, len(snap.Records))
+	var acc [32]byte
+	keys := make([]string, 0, len(snap.Records))
+	for k := range snap.Records {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		rec := snap.Records[k]
+		m.records[k] = rec
+		xorHash32(&acc, hashLeaseRecord(rec))
+	}
+	m.stateHash = acc
+	return acc, nil
+}
+
+func encodeLeaseReply(rep leaseReply) Result {
+	raw, _ := json.Marshal(rep)
+	return Result{Data: raw}
+}
+
+func xorHash32(dst *[32]byte, h [32]byte) {
+	for i := range dst {
+		dst[i] ^= h[i]
+	}
+}
+
+func hashLeaseRecord(rec lease.Record) [32]byte {
+	h := sha256Pool.Get().(hash.Hash)
+	h.Reset()
+	defer sha256Pool.Put(h)
+
+	_, _ = h.Write([]byte("hanzo/ha/lease-sm/v1:"))
+	var hdr [24]byte
+	binary.BigEndian.PutUint64(hdr[0:8], uint64(rec.ModRev))
+	binary.BigEndian.PutUint64(hdr[8:16], rec.Lease.Epoch)
+	binary.BigEndian.PutUint64(hdr[16:24], uint64(rec.Lease.ExpiresAt.UTC().UnixNano()))
+	_, _ = h.Write(hdr[:])
+	_, _ = h.Write([]byte(rec.Lease.Key))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write([]byte(rec.Lease.Node))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write([]byte(rec.Lease.Addr))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write([]byte(rec.Lease.Payload))
+	var out [32]byte
+	h.Sum(out[:0])
+	return out
+}
+
+// LeaseStore is a thin stateless lease.Store frontend backed directly by one
+// unified Quasar and LeaseStateMachine.
+type LeaseStore struct {
+	engine *Quasar
+	sm     *LeaseStateMachine
+}
+
+// NewLeaseStore wraps eng and sm as a linearizable, PQ-certified lease.Store.
+func NewLeaseStore(eng *Quasar, sm *LeaseStateMachine) *LeaseStore {
+	return &LeaseStore{engine: eng, sm: sm}
+}
+
+// Get performs a linearizable Quasar ReadIndex barrier and returns the current lease record.
+func (s *LeaseStore) Get(ctx context.Context, key string) (lease.Record, error) {
+	if err := s.engine.EnsureLinearizableRead(ctx); err != nil {
+		if errors.Is(err, ErrQuorumLost) {
+			return lease.Record{}, lease.ErrQuorumLost
+		}
+		return lease.Record{}, err
+	}
+	return s.sm.GetLocal(key), nil
+}
+
+// Create atomically creates key via Quasar consensus iff it does not yet exist.
+func (s *LeaseStore) Create(ctx context.Context, key string, next lease.WriterLease) (bool, lease.Record, error) {
+	return s.submit(ctx, leaseMutation{Op: leaseOpCreate, Key: key, Next: next})
+}
+
+// CompareAndSwap atomically updates key via Quasar consensus iff ModRev matches
+// and epoch transitions obey strict monotonicity.
+func (s *LeaseStore) CompareAndSwap(ctx context.Context, key string, expectedModRev int64, next lease.WriterLease) (bool, lease.Record, error) {
+	return s.submit(ctx, leaseMutation{Op: leaseOpCAS, Key: key, ExpectedModRev: expectedModRev, Next: next})
+}
+
+func (s *LeaseStore) submit(ctx context.Context, mut leaseMutation) (bool, lease.Record, error) {
+	raw, err := json.Marshal(mut)
+	if err != nil {
+		return false, lease.Record{}, err
+	}
+	res, err := s.engine.Submit(ctx, raw)
+	if err != nil {
+		if errors.Is(err, ErrQuorumLost) {
+			return false, lease.Record{}, lease.ErrQuorumLost
+		}
+		return false, lease.Record{}, err
+	}
+	var rep leaseReply
+	if err := json.Unmarshal(res.Data, &rep); err != nil {
+		return false, lease.Record{}, err
+	}
+	switch rep.ErrCode {
+	case "":
+		return rep.OK, rep.Record, nil
+	case "stale_epoch":
+		return false, rep.Record, fmt.Errorf("%w: %s", lease.ErrStaleEpoch, rep.ErrMsg)
+	case "not_holder":
+		return false, rep.Record, fmt.Errorf("%w: %s", lease.ErrNotLeaseHolder, rep.ErrMsg)
+	default:
+		return false, rep.Record, errors.New(rep.ErrMsg)
+	}
+}
+
+var _ lease.Store = (*LeaseStore)(nil)
