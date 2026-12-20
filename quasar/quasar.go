@@ -2203,10 +2203,13 @@ func (e *Quasar) handleZAPHeartbeat(_ context.Context, from string, msg *zap.Mes
 		return no(epoch, curH)
 	}
 	// Following the leader of an epoch is voting for it: record it, so a node
-	// that missed the election, or lost it as a candidate, still signs this
-	// leader's proposals and no other. Moving a self vote to the winner cannot
-	// elect two leaders: tryElect counts the vote only while it is still ours.
-	if req.Epoch > epoch || votedFor == "" || votedFor == e.cfg.NodeID {
+	// that missed the election, or voted for a candidate that lost it, still
+	// signs this leader's proposals and no other. At an equal epoch the sender
+	// is the winner, whose quorum was complete before its first heartbeat, so
+	// the vote moved here was never in it. A losing candidate's quorum would
+	// have to intersect the winner's in a member that voted for both, so it
+	// cannot form either.
+	if req.Epoch > epoch || votedFor != from {
 		if err := e.setTerm(req.Epoch, from); err != nil {
 			e.promiseMu.Unlock()
 			return no(epoch, curH)

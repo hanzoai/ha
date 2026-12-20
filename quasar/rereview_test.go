@@ -62,6 +62,53 @@ func TestLostCandidateSignsForWinner(t *testing.T) {
 	t.Fatalf("two of three members up, leader ready=%v quorum=%v: no write committed in 15s", st.Ready, st.QuorumHealthy)
 }
 
+// With five members the winner needs three signatures. A member that voted for
+// the candidate that lost the leader's epoch follows the winner too, and must
+// sign for it: with the winner's own voters down, the winner, the loser and the
+// loser's voter are the quorum.
+func TestLostCandidateVoterSignsForWinnerAtFiveMembers(t *testing.T) {
+	r := newRig(t, 5)
+	r.startAll()
+	lead := r.leader(15 * time.Second)
+	li := r.index(lead)
+	r.put("base", 10*time.Second)
+	r.converge(10 * time.Second)
+
+	ai, ci, bi, di := (li+1)%5, (li+2)%5, (li+3)%5, (li+4)%5
+	a, c := r.ms[ai].eng, r.ms[ci].eng
+	c.mu.Lock()
+	c.votedFor = c.cfg.NodeID // lost candidate of the leader's epoch
+	c.leaderID = ""
+	c.lastLeaderPing = time.Time{}
+	c.mu.Unlock()
+	a.mu.Lock()
+	a.votedFor = c.cfg.NodeID // voted for the lost candidate
+	a.mu.Unlock()
+	deadline := time.Now().Add(5 * time.Second)
+	for c.Status().LeaderID != r.ms[li].id {
+		if time.Now().After(deadline) {
+			t.Fatalf("lost candidate follows %q, want %s", c.Status().LeaderID, r.ms[li].id)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	r.stop(bi)
+	r.stop(di)
+
+	end := time.Now().Add(15 * time.Second)
+	for time.Now().Before(end) {
+		for _, e := range r.live() {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			_, err := e.Submit(ctx, encodeKVPayload("after", []byte("1")))
+			cancel()
+			if err == nil {
+				return
+			}
+		}
+	}
+	st := r.ms[li].eng.Status()
+	t.Fatalf("three of five members up, leader ready=%v quorum=%v: no write committed in 15s", st.Ready, st.QuorumHealthy)
+}
+
 // Replay restores the accepted proposal of the highest epoch for the next
 // height, whatever order the records were logged in.
 func TestReplayKeepsHighestEpochProposal(t *testing.T) {
