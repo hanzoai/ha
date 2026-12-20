@@ -328,9 +328,9 @@ func (w *walStore) rotate(replace bool) (walTicket, error) {
 // and deletes ONLY sealed WAL segments <= t.seq < active. A snapshot sealed
 // before a replacing install, or older than the snapshot on disk, is dropped
 // with errStaleSnapshot so a slow encoder can never roll the disk back. carry,
-// when set, returns the accepted proposal, which is re-recorded in the live
-// segment first so removing the covered segments cannot drop it.
-func (w *walStore) saveSnapshot(snap SnapshotMeta, t walTicket, carry func() *CommittedEntry) error {
+// when set, re-records the accepted proposal in the live segment first so
+// removing the covered segments cannot drop it.
+func (w *walStore) saveSnapshot(snap SnapshotMeta, t walTicket, carry func() error) error {
 	if w == nil {
 		return nil
 	}
@@ -355,10 +355,8 @@ func (w *walStore) saveSnapshot(snap SnapshotMeta, t walTicket, carry func() *Co
 	w.snapHeight = snap.LastHeight
 
 	if carry != nil {
-		if p := carry(); p != nil {
-			if err := w.appendProposal(p); err != nil {
-				return err
-			}
+		if err := carry(); err != nil {
+			return err
 		}
 	}
 

@@ -243,32 +243,3 @@ func TestCertBindsPreviousEntry(t *testing.T) {
 		t.Fatal("certificate accepted with a different previous hash")
 	}
 }
-
-// A candidate that lost its election has voted for itself in that epoch for
-// good, but the member that won still leads it: the loser follows the winner
-// instead of standing outside the cluster until the next epoch.
-func TestLostCandidateFollowsWinner(t *testing.T) {
-	r := newRig(t, 3)
-	r.startAll()
-	lead := r.leader(10 * time.Second)
-	li := r.index(lead)
-	r.put("base", 10*time.Second)
-	r.converge(10 * time.Second)
-
-	f := r.ms[(li+1)%3].eng
-	f.mu.Lock()
-	f.votedFor = f.cfg.NodeID
-	f.leaderID = ""
-	f.lastLeaderPing = time.Time{}
-	f.mu.Unlock()
-
-	deadline := time.Now().Add(5 * time.Second)
-	for f.Status().LeaderID != r.ms[li].id {
-		if time.Now().After(deadline) {
-			t.Fatalf("lost candidate follows %q, want %s", f.Status().LeaderID, r.ms[li].id)
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	r.put("after", 10*time.Second)
-	r.converge(10 * time.Second)
-}

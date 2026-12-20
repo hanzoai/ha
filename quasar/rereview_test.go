@@ -1,0 +1,250 @@
+// Copyright 2025-2026 Hanzo AI Inc. All Rights Reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+
+package quasar
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"slices"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"lux.network/zap"
+)
+
+// A candidate that lost epoch E follows the winner and must also sign for it:
+// with the member that voted for the winner down, the winner and the loser are
+// the quorum, and writes must still commit.
+func TestLostCandidateSignsForWinner(t *testing.T) {
+	r := newRig(t, 3)
+	r.startAll()
+	lead := r.leader(10 * time.Second)
+	li := r.index(lead)
+	r.put("base", 10*time.Second)
+	r.converge(10 * time.Second)
+
+	fi := (li + 1) % 3
+	gi := (li + 2) % 3
+	f := r.ms[fi].eng
+	f.mu.Lock()
+	f.votedFor = f.cfg.NodeID // lost candidate of the leader's epoch
+	f.leaderID = ""
+	f.lastLeaderPing = time.Time{}
+	f.mu.Unlock()
+	deadline := time.Now().Add(5 * time.Second)
+	for f.Status().LeaderID != r.ms[li].id {
+		if time.Now().After(deadline) {
+			t.Fatalf("lost candidate follows %q, want %s", f.Status().LeaderID, r.ms[li].id)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	r.stop(gi)
+
+	end := time.Now().Add(15 * time.Second)
+	for time.Now().Before(end) {
+		for _, e := range r.live() {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			_, err := e.Submit(ctx, encodeKVPayload("after", []byte("1")))
+			cancel()
+			if err == nil {
+				return
+			}
+		}
+	}
+	st := r.ms[li].eng.Status()
+	t.Fatalf("two of three members up, leader ready=%v quorum=%v: no write committed in 15s", st.Ready, st.QuorumHealthy)
+}
+
+// Replay restores the accepted proposal of the highest epoch for the next
+// height, whatever order the records were logged in.
+func TestReplayKeepsHighestEpochProposal(t *testing.T) {
+	r := newRig(t, 3)
+	r.startAll()
+	lead := r.leader(10 * time.Second)
+	li := r.index(lead)
+	r.put("base", 10*time.Second)
+	r.converge(10 * time.Second)
+	fi := (li + 1) % 3
+	f := r.ms[fi].eng
+	f.mu.RLock()
+	h, last, ep := f.height, f.lastHash, f.epoch
+	f.mu.RUnlock()
+	r.stop(fi)
+
+	w, err := openWAL(r.ms[fi].dir, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mk := func(epoch uint64, v string) *CommittedEntry {
+		p := encodeKVPayload("k", []byte(v))
+		return &CommittedEntry{Height: h + 1, Epoch: epoch, Payload: p,
+			Cert: QuasarCert{Epoch: epoch, Height: h + 1, PrevHash: last, ValueHash: computeEntryHash(last, h+1, 0, p, nil)}}
+	}
+	if err := w.appendProposal(mk(ep+1, "q")); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.appendProposal(mk(ep, "p")); err != nil {
+		t.Fatal(err)
+	}
+	_ = w.close()
+
+	e := r.build(fi)
+	e.mu.RLock()
+	got := e.pending
+	e.mu.RUnlock()
+	if got == nil || got.Epoch != ep+1 {
+		var ge uint64
+		if got != nil {
+			ge = got.Epoch
+		}
+		t.Fatalf("logged a proposal of epoch %d after one of epoch %d, replay restored epoch %d", ep, ep+1, ge)
+	}
+}
+
+// Re-recording the accepted proposal for a compaction is one step with the
+// promises: it waits for a proposal being accepted and then records that one.
+func TestCompactionCarryWaitsForPromises(t *testing.T) {
+	r := newRig(t, 3)
+	e := r.build(0)
+	e.promiseMu.Lock()
+	done := make(chan error, 1)
+	go func() { done <- e.carryPending() }()
+	select {
+	case <-done:
+		t.Fatal("carryPending read the accepted proposal while a promise was being made")
+	case <-time.After(100 * time.Millisecond):
+	}
+	e.promiseMu.Unlock()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("carryPending never ran")
+	}
+}
+
+// Installing a snapshot puts it on disk before the new height is visible, so no
+// proposal or entry above the snapshot can be logged ahead of the snapshot that
+// anchors it. A refused snapshot write leaves the node's memory as it was.
+func TestSnapshotInstallPersistsBeforeMemoryAdvances(t *testing.T) {
+	r := newRig(t, 3)
+	r.startAll()
+	lead := r.leader(10 * time.Second)
+	li := r.index(lead)
+	r.put("base", 10*time.Second)
+	r.converge(10 * time.Second)
+	fi := (li + 1) % 3
+	f := r.ms[fi].eng
+
+	// A directory where the snapshot's temporary file goes refuses the write.
+	if err := os.Mkdir(filepath.Join(r.ms[fi].dir, snapFileName+".tmp"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	f.mu.RLock()
+	before := len(f.log.entries)
+	f.mu.RUnlock()
+	if before == 0 {
+		t.Fatal("follower retains no entries to compare")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if err := f.syncFromPeerForce(ctx, r.ms[li].id); err == nil || !f.halted() {
+		t.Fatalf("install with an unwritable snapshot: err=%v halted=%v, want an error and a halt", err, f.halted())
+	}
+	f.mu.RLock()
+	after := len(f.log.entries)
+	f.mu.RUnlock()
+	if after != before {
+		t.Fatalf("install changed the node's memory (%d -> %d retained entries) before its snapshot was on disk", before, after)
+	}
+}
+
+// A forwarded write whose acknowledgement is not read in time (the follower's
+// connection is busy inside a slow durable write) has been handed to the leader,
+// which commits it. The follower must report the outcome unknown and never
+// forward it again.
+func TestForwardAckTimeoutNeverDuplicatesWrite(t *testing.T) {
+	r := newRig(t, 3)
+	r.startAll()
+	lead := r.leader(10 * time.Second)
+	li := r.index(lead)
+	r.put("base", 10*time.Second)
+	r.converge(10 * time.Second)
+	fi := (li + 1) % 3
+	f := r.ms[fi].eng
+
+	var slow atomic.Bool
+	f.zapNode.Handle(ZAPOpPropose, func(ctx context.Context, from string, msg *zap.Message) (*zap.Message, error) {
+		if slow.CompareAndSwap(true, false) {
+			time.Sleep(4 * time.Second)
+		}
+		return f.handleZAPPropose(ctx, from, msg)
+	})
+
+	needle := encodeKVPayload("dup-target", []byte("1"))
+	var applies atomic.Int32
+	r.ms[li].eng.SetOnApply(func(ce CommittedEntry) {
+		if bytes.Equal(ce.Payload, needle) {
+			applies.Add(1)
+		}
+		for _, b := range ce.Batch {
+			if bytes.Equal(b, needle) {
+				applies.Add(1)
+			}
+		}
+	})
+
+	slow.Store(true)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_, _ = lead.Submit(ctx, encodeKVPayload("w0", []byte("1")))
+	}()
+	time.Sleep(150 * time.Millisecond) // f is now inside the stalled Propose
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	_, err := f.Submit(ctx, needle)
+	cancel()
+	if err != nil && !errors.Is(err, ErrOutcomeUnknown) {
+		t.Fatalf("forward with no acknowledgement: %v, want ErrOutcomeUnknown", err)
+	}
+	time.Sleep(6 * time.Second)
+	if n := applies.Load(); n != 1 {
+		t.Fatalf("one client write was applied %d times (client saw err=%v)", n, err)
+	}
+}
+
+// A leader that is gone was never sent the request: the write is retried
+// against the next leader instead of being reported unknown.
+func TestForwardToUnreachableLeaderIsNotUnknown(t *testing.T) {
+	r := newRig(t, 3)
+	r.startAll()
+	lead := r.leader(10 * time.Second)
+	li := r.index(lead)
+	r.put("base", 10*time.Second)
+	r.converge(10 * time.Second)
+	f := r.ms[(li+1)%3].eng
+	id := r.ms[li].id
+	r.stop(li)
+	deadline := time.Now().Add(10 * time.Second)
+	for slices.Contains(f.zapNode.Peers(), id) {
+		if time.Now().After(deadline) {
+			t.Fatal("follower still holds a connection to the stopped leader")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, _, err := f.forwardToLeader(ctx, id, [][]byte{encodeKVPayload("never", []byte("1"))})
+	if err == nil || errors.Is(err, ErrOutcomeUnknown) {
+		t.Fatalf("forward to a stopped leader: %v, want a plain error", err)
+	}
+}

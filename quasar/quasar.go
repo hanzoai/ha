@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"log/slog"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -70,7 +71,11 @@ const (
 	peerInflightMax = 32
 )
 
-var errPeerBusy = errors.New("quasar: peer has too many calls in flight")
+// errNotSent marks a call that failed before any byte of its request could
+// have reached the peer.
+var errNotSent = errors.New("quasar: request not sent")
+
+var errPeerBusy = fmt.Errorf("%w: peer has too many calls in flight", errNotSent)
 
 // peerSlots holds the in-flight budgets for one peer: data for log replication
 // (Propose, Finalized), control for everything else, so a replication backlog
@@ -417,8 +422,10 @@ func New(cfg Config) (*Quasar, error) {
 				return nil, fmt.Errorf("quasar: wal gap: record for height %d after height %d", ent.Height, height)
 			}
 			if rec.proposal {
-				p := ent
-				pending = &p
+				if pending == nil || ent.Epoch >= pending.Epoch {
+					p := ent
+					pending = &p
+				}
 				continue
 			}
 			if lastHash != ([32]byte{}) && ent.Cert.PrevHash != lastHash {
@@ -1400,12 +1407,20 @@ func (e *Quasar) applyCommitted(entry CommittedEntry, isLeader bool) ([]Result, 
 	return results, entry, true, nil
 }
 
-// carryPending returns the accepted proposal so a snapshot can re-record it in
-// the live segment before the segments that held it are removed.
-func (e *Quasar) carryPending() *CommittedEntry {
+// carryPending re-records the accepted proposal in the live segment before the
+// segments that held it are removed. Under promiseMu the read and the append are
+// one step with respect to persistPending, so a proposal accepted in the same
+// moment is never overwritten in the log by the one it replaced.
+func (e *Quasar) carryPending() error {
+	e.promiseMu.Lock()
+	defer e.promiseMu.Unlock()
 	e.mu.RLock()
-	defer e.mu.RUnlock()
-	return e.pending
+	p := e.pending
+	e.mu.RUnlock()
+	if p == nil {
+		return nil
+	}
+	return e.wal.appendProposal(p)
 }
 
 // ForceCompact synchronously captures a lossless snapshot and rotates the WAL.
@@ -2188,8 +2203,10 @@ func (e *Quasar) handleZAPHeartbeat(_ context.Context, from string, msg *zap.Mes
 		return no(epoch, curH)
 	}
 	// Following the leader of an epoch is voting for it: record it, so a node
-	// that missed the election still signs this leader's proposals and no other.
-	if req.Epoch > epoch || votedFor == "" {
+	// that missed the election, or lost it as a candidate, still signs this
+	// leader's proposals and no other. Moving a self vote to the winner cannot
+	// elect two leaders: tryElect counts the vote only while it is still ours.
+	if req.Epoch > epoch || votedFor == "" || votedFor == e.cfg.NodeID {
 		if err := e.setTerm(req.Epoch, from); err != nil {
 			e.promiseMu.Unlock()
 			return no(epoch, curH)
@@ -2835,13 +2852,26 @@ func (e *Quasar) syncFromPeerInternal(ctx context.Context, peerID string, forceS
 				e.halt(err)
 				return err
 			}
-			var ticket walTicket
+			// The snapshot reaches the disk before the new height is visible, so no
+			// proposal or entry above it can be logged ahead of the snapshot that
+			// anchors it. A crash in between replays the old state and syncs again.
 			if e.wal != nil {
-				var terr error
-				if ticket, terr = e.wal.rotate(true); terr != nil {
+				ticket, terr := e.wal.rotate(true)
+				if terr != nil {
 					e.applyMu.Unlock()
 					e.halt(terr)
 					return terr
+				}
+				if serr := e.wal.saveSnapshot(SnapshotMeta{
+					LastHeight: resp.SnapHeight,
+					LastEpoch:  resp.SnapEpoch,
+					LastHash:   resp.SnapLastHash,
+					StateHash:  restoredSH,
+					Data:       buf,
+				}, ticket, e.carryPending); serr != nil && !errors.Is(serr, errStaleSnapshot) {
+					e.applyMu.Unlock()
+					e.halt(serr)
+					return serr
 				}
 			}
 			e.promiseMu.Lock()
@@ -2870,20 +2900,6 @@ func (e *Quasar) syncFromPeerInternal(ctx context.Context, peerID string, forceS
 			e.promiseMu.Unlock()
 			e.applyMu.Unlock()
 
-			if e.wal != nil {
-				if serr := e.wal.saveSnapshot(SnapshotMeta{
-					LastHeight: resp.SnapHeight,
-					LastEpoch:  resp.SnapEpoch,
-					LastHash:   resp.SnapLastHash,
-					StateHash:  restoredSH,
-					Data:       buf,
-				}, ticket, e.carryPending); serr != nil && !errors.Is(serr, errStaleSnapshot) {
-					// Memory is ahead of the disk image; a restart reloads the
-					// last consistent state and syncs again.
-					e.halt(serr)
-					return serr
-				}
-			}
 			forceSnapshot = false
 			continue
 		}
@@ -2960,13 +2976,19 @@ func (e *Quasar) forwardToLeader(ctx context.Context, leaderID string, payloads 
 	}
 	rctx, cancel := context.WithTimeout(ctx, fwdTimeout)
 	defer cancel()
+	// The leader starts the proposal before it acknowledges the request, so
+	// once the frame may be on the wire every failure leaves the write possibly
+	// committed.
 	rawAck, err := e.callPeerBin(rctx, leaderID, ZAPOpForward, encodeForwardReq(&req))
 	if err != nil {
-		return nil, "", err
+		if errors.Is(err, errNotSent) {
+			return nil, "", err
+		}
+		return nil, "", unknownOutcome(err)
 	}
 	ack, err := decodeFinalizedAck(rawAck)
 	if err != nil {
-		return nil, "", err
+		return nil, "", unknownOutcome(err)
 	}
 	if !ack.OK {
 		return nil, "", errors.New(ack.Err)
@@ -3039,14 +3061,23 @@ func (e *Quasar) callPeerBin(ctx context.Context, peerID string, op uint16, payl
 	}
 	msg, err := encodeZAPRaw(op, payload)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %v", errNotSent, err)
+	}
+
+	// A Forward is sent once. The leader commits it as soon as it reads it, so a
+	// resend would commit it twice; the caller decides what a failure means.
+	if op == ZAPOpForward && !slices.Contains(e.zapNode.Peers(), peerID) {
+		got, cerr := e.zapNode.ConnectDirectID(pv.zapAddr)
+		if cerr != nil || got != peerID {
+			return nil, fmt.Errorf("%w: no connection to %s", errNotSent, peerID)
+		}
 	}
 
 	resp, err := e.zapNode.Call(ctx, peerID, msg)
 	if err != nil {
 		// Never tear down / redial a healthy peer's Pure-PQ mTLS connection when
 		// the caller simply cancelled ctx early after reaching quorum!
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || op == ZAPOpForward {
 			return nil, err
 		}
 		got, cerr := e.zapNode.ConnectDirectID(pv.zapAddr)

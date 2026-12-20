@@ -54,6 +54,7 @@ func (e *Quasar) halted() bool { return e.haltedFlag.Load() }
 // held, mu must not.
 func (e *Quasar) setTerm(epoch uint64, votedFor string) error {
 	if e.wal != nil {
+		defer e.noteSlowSync("vote", time.Now())
 		if err := saveHardState(e.wal.dir, hardState{epoch: epoch, votedFor: votedFor}); err != nil {
 			e.halt(err)
 			return err
@@ -89,6 +90,7 @@ func (e *Quasar) learnEpoch(epoch uint64) {
 // promiseMu must be held, mu must not.
 func (e *Quasar) persistPending(p *CommittedEntry) error {
 	if e.wal != nil {
+		defer e.noteSlowSync("proposal", time.Now())
 		if err := e.wal.appendProposal(p); err != nil {
 			e.halt(err)
 			return err
@@ -98,6 +100,15 @@ func (e *Quasar) persistPending(p *CommittedEntry) error {
 	e.pending = p
 	e.mu.Unlock()
 	return nil
+}
+
+// noteSlowSync reports a durable write that took longer than a heartbeat: the
+// follower's connection answers nothing while it waits, so the cost shows up as
+// lag and unknown outcomes, and this is where it is measured on the real disk.
+func (e *Quasar) noteSlowSync(what string, start time.Time) {
+	if d := time.Since(start); d > e.cfg.HeartbeatInterval {
+		e.logger.Warn("quasar durable write is slow", "node_id", e.cfg.NodeID, "what", what, "took", d)
+	}
 }
 
 // acceptedLocked is the position of this node's durable log for elections: the
