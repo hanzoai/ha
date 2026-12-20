@@ -10,16 +10,19 @@
 package main
 
 import (
+	"bytes"
 	"compress/gzip"
 	"context"
-	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -41,6 +44,12 @@ func main() {
 		case "probe":
 			runProbe(os.Args[2:])
 			return
+		case "identity":
+			runIdentity(os.Args[2:])
+			return
+		case "pki":
+			runPKI(os.Args[2:])
+			return
 		}
 	}
 	runServer(os.Args[1:])
@@ -52,97 +61,68 @@ func runServer(args []string) {
 		nodeID        = fs.String("id", envOr("QUASAR_KEEPER_NODE_ID", envOr("POD_NAME", "quasarkeeper-0")), "unique validator node ID")
 		clientAddr    = fs.String("client-addr", envOr("QUASAR_KEEPER_CLIENT_ADDR", ":9181"), "ZooKeeper/ClickHouse Keeper TCP listen address")
 		zapAddr       = fs.String("zap-addr", envOr("QUASAR_KEEPER_ZAP_ADDR", ":9234"), "Quasar Pure-PQ ZAP P2P listen address")
-		httpAddr      = fs.String("http-addr", envOr("QUASAR_KEEPER_HTTP_ADDR", ":8080"), "internal health/admin HTTP listen address")
+		httpAddr      = fs.String("http-addr", envOr("QUASAR_KEEPER_HTTP_ADDR", ":8080"), "health and read-only status HTTP listen address")
+		adminAddr     = fs.String("admin-addr", envOr("QUASAR_KEEPER_ADMIN_ADDR", "127.0.0.1:8081"), "write-admin HTTP listen address; must be loopback")
 		peersSpec     = fs.String("peers", envOr("QUASAR_KEEPER_PEERS", ""), "comma-separated id=host:port list of all Quasar validators")
 		dataDir       = fs.String("data-dir", envOr("QUASAR_KEEPER_DATA_DIR", ""), "directory for WAL and gzipped snapshot persistence")
 		importFile    = fs.String("import-snapshot", envOr("QUASAR_KEEPER_IMPORT_SNAPSHOT", ""), "optional JSON znode snapshot file to seed on cold start")
-		certFile      = fs.String("tls-cert", envOr("QUASAR_KEEPER_TLS_CERT", ""), "ML-DSA-65 leaf cert PEM for Pure-PQ mTLS ZAP")
-		keyFile       = fs.String("tls-key", envOr("QUASAR_KEEPER_TLS_KEY", ""), "ML-DSA-65 leaf key PEM for Pure-PQ mTLS ZAP")
-		caFile        = fs.String("tls-ca", envOr("QUASAR_KEEPER_TLS_CA", ""), "ML-DSA-65 CA bundle PEM for Pure-PQ mTLS ZAP")
 		tlsServerName = fs.String("tls-server-name", envOr("QUASAR_KEEPER_TLS_SERVER_NAME", "hanzo-pq-zap.internal"), "TLS ServerName verified on peer ML-DSA-65 certificates")
-		seedFile      = fs.String("cluster-seed-file", envOr("QUASAR_KEEPER_CLUSTER_SEED_FILE", ""), "file whose SHA-256 derives deterministic BLS+ML-DSA-65 validator keys (defaults to --tls-key)")
 		purePQ        = fs.Bool("pure-pq", envOr("QUASAR_KEEPER_PURE_PQ", "true") != "false", "require Pure-PQ mTLS 1.3 (ML-KEM-1024 + ML-DSA-65) on ZAP")
+		kmsURL        = fs.String("kms-url", envOr("QUASAR_KEEPER_KMS_URL", "https://kms.hanzo.ai"), "Hanzo KMS base URL")
+		kmsIdentity   = fs.String("kms-identity", envOr("QUASAR_KEEPER_KMS_IDENTITY", ""), "KMS machine identity ID bound to this pod's IAM workload token")
+		kmsJWTFile    = fs.String("kms-jwt-file", envOr("QUASAR_KEEPER_KMS_JWT_FILE", "/var/run/secrets/kubernetes.io/serviceaccount/token"), "IAM workload token exchanged for KMS access")
+		kmsProject    = fs.String("kms-project", envOr("QUASAR_KEEPER_KMS_PROJECT", "hanzo"), "KMS project slug")
+		kmsEnv        = fs.String("kms-env", envOr("QUASAR_KEEPER_KMS_ENV", "prod"), "KMS environment slug")
+		kmsPath       = fs.String("kms-path", envOr("QUASAR_KEEPER_KMS_PATH", "/quasarkeeper"), "KMS folder: members/<id>/{seed,tls.crt,tls.key} and shared/{ca.crt,validators}")
 	)
 	_ = fs.Parse(args)
 
 	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	if err := requireLoopback(*adminAddr); err != nil {
+		logger.Error("admin listener refused", "err", err)
+		os.Exit(1)
+	}
 
 	var (
-		tlsCfg      *tls.Config
-		clusterSeed []byte
-		err         error
+		tlsCfg     *tls.Config
+		localKeys  *quasarkeeper.ValidatorKeyPair
+		validators []quasarkeeper.ValidatorIdentity
+		err        error
 	)
-	if *certFile != "" && *keyFile != "" && *caFile != "" {
-		tlsCfg, err = loadPurePQTLS(*certFile, *keyFile, *caFile, *tlsServerName)
+	if peers := parsePeers(*peersSpec); len(peers) > 0 {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		kms := newKMSClient(*kmsURL, *kmsIdentity, *kmsJWTFile, *kmsProject, *kmsEnv)
+		mine, merr := kms.secrets(ctx, *kmsPath+"/members/"+*nodeID, "seed", "tls.crt", "tls.key")
+		shared, serr := kms.secrets(ctx, *kmsPath+"/shared", "ca.crt", "validators")
+		cancel()
+		if merr != nil || serr != nil {
+			logger.Error("read keys from KMS failed", "member", merr, "shared", serr)
+			os.Exit(1)
+		}
+		tlsCfg, err = loadPurePQTLS([]byte(mine["tls.crt"]), []byte(mine["tls.key"]), []byte(shared["ca.crt"]), *tlsServerName)
 		if err != nil {
 			logger.Error("load Pure-PQ TLS failed", "err", err)
 			os.Exit(1)
 		}
-		sf := *seedFile
-		if sf == "" {
-			sf = *keyFile
-		}
-		rawSeed, rerr := os.ReadFile(sf)
-		if rerr != nil {
-			logger.Error("read cluster seed file failed", "path", sf, "err", rerr)
-			os.Exit(1)
-		}
-		sum := sha256.Sum256(rawSeed)
-		clusterSeed = sum[:]
-	} else if *purePQ {
-		pki, err := quasarkeeper.GeneratePurePQClusterPKI([]string{*nodeID}, "")
+		localKeys, validators, err = clusterIdentity(*nodeID, []byte(mine["seed"]), []byte(shared["validators"]), peers)
 		if err != nil {
-			logger.Error("generate ephemeral Pure-PQ PKI failed", "err", err)
-			os.Exit(1)
-		}
-		tlsCfg, err = pki.NodeTLSConfig(*nodeID)
-		if err != nil {
-			logger.Error("build Pure-PQ TLS config failed", "err", err)
-			os.Exit(1)
-		}
-	}
-	if s := strings.TrimSpace(os.Getenv("QUASAR_KEEPER_CLUSTER_SEED")); s != "" {
-		sum := sha256.Sum256([]byte(s))
-		clusterSeed = sum[:]
-	}
-
-	peers := parsePeers(*peersSpec)
-	var (
-		localKeys  *quasarkeeper.ValidatorKeyPair
-		validators []quasarkeeper.ValidatorIdentity
-	)
-	if len(peers) > 0 {
-		if len(clusterSeed) == 0 {
-			logger.Error("multi-node --peers requires Pure-PQ TLS key or QUASAR_KEEPER_CLUSTER_SEED for deterministic validator identity")
-			os.Exit(1)
-		}
-		ids := make([]string, 0, len(peers))
-		for id := range peers {
-			ids = append(ids, id)
-		}
-		sort.Strings(ids)
-		for _, id := range ids {
-			kp, derr := quasarkeeper.DeriveValidatorKeyPair(clusterSeed, id, peers[id])
-			if derr != nil {
-				logger.Error("derive validator keys failed", "id", id, "err", derr)
-				os.Exit(1)
-			}
-			validators = append(validators, kp.Identity())
-			if id == *nodeID {
-				localKeys = kp
-			}
-		}
-		if localKeys == nil {
-			logger.Error("local node ID not found in --peers", "id", *nodeID, "peers", *peersSpec)
+			logger.Error("validator identity refused", "err", err)
 			os.Exit(1)
 		}
 	} else {
-		if len(clusterSeed) > 0 {
-			localKeys, err = quasarkeeper.DeriveValidatorKeyPair(clusterSeed, *nodeID, *zapAddr)
-		} else {
-			localKeys, err = quasarkeeper.GenerateValidatorKeyPair(*nodeID, *zapAddr)
+		// One node, no peers, no persistent identity: a throwaway PKI and keys.
+		if *purePQ {
+			pki, err := quasarkeeper.GeneratePurePQClusterPKI([]string{*nodeID}, "")
+			if err != nil {
+				logger.Error("generate ephemeral Pure-PQ PKI failed", "err", err)
+				os.Exit(1)
+			}
+			if tlsCfg, err = pki.NodeTLSConfig(*nodeID); err != nil {
+				logger.Error("build Pure-PQ TLS config failed", "err", err)
+				os.Exit(1)
+			}
 		}
-		if err != nil {
+		if localKeys, err = quasarkeeper.GenerateValidatorKeyPair(*nodeID, *zapAddr); err != nil {
 			logger.Error("init validator keys failed", "err", err)
 			os.Exit(1)
 		}
@@ -193,88 +173,29 @@ func runServer(args []string) {
 
 	var httpSrv *http.Server
 	if *httpAddr != "" {
-		mux := http.NewServeMux()
-		statusHandler := func(w http.ResponseWriter, _ *http.Request) {
-			st := srv.Engine().Status()
-			znodes, ephs, approxBytes := srv.Engine().Tree().Stats()
-			payload := map[string]any{
-				"node_id":        st.NodeID,
-				"leader_id":      st.LeaderID,
-				"is_leader":      st.IsLeader,
-				"epoch":          st.Epoch,
-				"height":         st.Height,
-				"zxid":           st.Zxid,
-				"validators":     st.Validators,
-				"threshold":      st.Threshold,
-				"quorum_healthy": st.QuorumHealthy,
-				"lag":            st.Lag,
-				"ready":          st.Ready,
-				"pure_pq":        st.PurePQ,
-				"crypto":         st.Crypto,
-				"znode_count":    znodes,
-				"ephemerals":     ephs,
-				"data_bytes":     approxBytes,
-				"state_hash":     st.StateHash,
-			}
-			w.Header().Set("Content-Type", "application/json")
-			if !st.Ready {
-				w.WriteHeader(http.StatusServiceUnavailable)
-			}
-			_ = json.NewEncoder(w).Encode(payload)
-		}
-		mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte("ok\n"))
-		})
-		mux.HandleFunc("/readyz", statusHandler)
-		mux.HandleFunc("/admin/status", statusHandler)
-		mux.HandleFunc("/admin/import-batch", func(w http.ResponseWriter, r *http.Request) {
-			if r.Method != http.MethodPost {
-				http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-				return
-			}
-			var body io.Reader = r.Body
-			if strings.EqualFold(r.Header.Get("Content-Encoding"), "gzip") {
-				gr, gerr := gzip.NewReader(r.Body)
-				if gerr != nil {
-					http.Error(w, "invalid gzip: "+gerr.Error(), http.StatusBadRequest)
-					return
-				}
-				defer gr.Close()
-				body = gr
-			}
-			var batch quasarkeeper.ImportBatch
-			if err := json.NewDecoder(body).Decode(&batch); err != nil {
-				http.Error(w, "invalid JSON: "+err.Error(), http.StatusBadRequest)
-				return
-			}
-			ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
-			defer cancel()
-			resp, err := srv.Engine().Submit(ctx, quasarkeeper.Mutation{
-				Kind:        quasarkeeper.MutImportBatch,
-				ImportBatch: &batch,
-			})
-			if err != nil {
-				http.Error(w, "quasar commit failed: "+err.Error(), http.StatusInternalServerError)
-				return
-			}
-			znodes, _, _ := srv.Engine().Tree().Stats()
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"ok":          true,
-				"zxid":        resp.Zxid,
-				"znode_count": znodes,
-				"imported":    len(batch.Nodes),
-				"compacted":   batch.Compact,
-			})
-		})
 		httpSrv = &http.Server{
 			Addr:              *httpAddr,
-			Handler:           mux,
+			Handler:           statusMux(srv),
 			ReadHeaderTimeout: 10 * time.Second,
 		}
 		go func() {
 			if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+				logger.Error("http server failed", "err", err)
+			}
+		}()
+	}
+
+	// Writes to the tree outside the client protocol are reachable from this
+	// pod only: the listener is loopback, and the migrate command runs inside it.
+	var adminSrv *http.Server
+	if *adminAddr != "" {
+		adminSrv = &http.Server{
+			Addr:              *adminAddr,
+			Handler:           adminMux(srv),
+			ReadHeaderTimeout: 10 * time.Second,
+		}
+		go func() {
+			if err := adminSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 				logger.Error("admin http server failed", "err", err)
 			}
 		}()
@@ -285,6 +206,7 @@ func runServer(args []string) {
 		"client_addr", srv.Addr(),
 		"zap_addr", *zapAddr,
 		"http_addr", *httpAddr,
+		"admin_addr", *adminAddr,
 		"validators", len(validators),
 		"pure_pq", *purePQ,
 		"consensus", "Quasar(BLS-12-381+ML-DSA-65)",
@@ -294,10 +216,12 @@ func runServer(args []string) {
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 	<-sigCh
 	logger.Info("shutting down quasar keeper")
-	if httpSrv != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		_ = httpSrv.Shutdown(ctx)
-		cancel()
+	for _, s := range []*http.Server{httpSrv, adminSrv} {
+		if s != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			_ = s.Shutdown(ctx)
+			cancel()
+		}
 	}
 	_ = srv.Close()
 }
@@ -306,7 +230,7 @@ func runMigrate(args []string) {
 	fs := flag.NewFlagSet("migrate", flag.ExitOnError)
 	var (
 		fromAddr    = fs.String("from", "", "source ZooKeeper/ClickHouse Keeper host:port (e.g. datastore-1.datastore-headless.hanzo.svc.cluster.local:9181)")
-		toAdminURL  = fs.String("to", "", "target Quasar Keeper admin HTTP URL (e.g. http://quasarkeeper-0.quasarkeeper-headless.hanzo.svc.cluster.local:8080)")
+		toAdminURL  = fs.String("to", "http://127.0.0.1:8081", "write-admin URL of the Quasar Keeper member this runs inside")
 		verifyAddrs = fs.String("verify-addrs", "", "comma-separated target Quasar Keeper :9181 addresses for byte-for-byte spot-check verification")
 		rootPath    = fs.String("root", "/datastore", "root znode subtree to export and migrate")
 		workers     = fs.Int("workers", 16, "concurrent ZooKeeper export workers")
@@ -315,8 +239,8 @@ func runMigrate(args []string) {
 	)
 	_ = fs.Parse(args)
 
-	if *fromAddr == "" || *toAdminURL == "" {
-		fmt.Fprintln(os.Stderr, "usage: quasarkeeper migrate --from host:9181 --to http://host:8080 [--verify-addrs h0:9181,h1:9181,h2:9181] [--root /datastore]")
+	if *fromAddr == "" {
+		fmt.Fprintln(os.Stderr, "usage: quasarkeeper migrate --from host:9181 [--to http://127.0.0.1:8081] [--verify-addrs h0:9181,h1:9181,h2:9181] [--root /datastore]")
 		os.Exit(2)
 	}
 
@@ -408,18 +332,14 @@ func envOr(key, fallback string) string {
 	return fallback
 }
 
-func loadPurePQTLS(certFile, keyFile, caFile, serverName string) (*tls.Config, error) {
-	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
+func loadPurePQTLS(certPEM, keyPEM, caPEM []byte, serverName string) (*tls.Config, error) {
+	cert, err := tls.X509KeyPair(certPEM, keyPEM)
 	if err != nil {
 		return nil, fmt.Errorf("load keypair: %w", err)
 	}
-	caPEM, err := os.ReadFile(caFile)
-	if err != nil {
-		return nil, fmt.Errorf("read CA: %w", err)
-	}
 	pool := x509.NewCertPool()
 	if !pool.AppendCertsFromPEM(caPEM) {
-		return nil, fmt.Errorf("no valid PEM certificates in %s", caFile)
+		return nil, errors.New("no valid PEM certificates in the CA bundle")
 	}
 	return kine.PurePQTLSConfig(&tls.Config{
 		ServerName:             serverName,
@@ -429,4 +349,227 @@ func loadPurePQTLS(certFile, keyFile, caFile, serverName string) (*tls.Config, e
 		ClientAuth:             tls.RequireAndVerifyClientCert,
 		SessionTicketsDisabled: true,
 	}), nil
+}
+
+// requireLoopback refuses any admin address that is not on the loopback interface.
+func requireLoopback(addr string) error {
+	if addr == "" {
+		return nil
+	}
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return err
+	}
+	if host == "localhost" {
+		return nil
+	}
+	if ip := net.ParseIP(host); ip == nil || !ip.IsLoopback() {
+		return fmt.Errorf("%q is not a loopback address", addr)
+	}
+	return nil
+}
+
+// clusterIdentity builds this member's validator keys from its seed and the
+// published validator set, and refuses a seed that does not belong to the
+// identity the cluster has on record for it.
+func clusterIdentity(id string, seed, published []byte, peers map[string]string) (*quasarkeeper.ValidatorKeyPair, []quasarkeeper.ValidatorIdentity, error) {
+	var set []quasarkeeper.ValidatorIdentity
+	if err := json.Unmarshal(published, &set); err != nil {
+		return nil, nil, fmt.Errorf("validators: %w", err)
+	}
+	byID := make(map[string]quasarkeeper.ValidatorIdentity, len(set))
+	for _, v := range set {
+		byID[v.NodeID] = v
+	}
+	var out []quasarkeeper.ValidatorIdentity
+	for pid, addr := range peers {
+		v, ok := byID[pid]
+		if !ok {
+			return nil, nil, fmt.Errorf("peer %q has no published validator identity", pid)
+		}
+		v.ZAPAddr = addr
+		out = append(out, v)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].NodeID < out[j].NodeID })
+	own, ok := peers[id]
+	if !ok {
+		return nil, nil, fmt.Errorf("local node ID %q not found in --peers", id)
+	}
+	kp, err := quasarkeeper.DeriveValidatorKeyPair(seed, id, own)
+	if err != nil {
+		return nil, nil, err
+	}
+	want := byID[id]
+	got := kp.Identity()
+	if !bytes.Equal(got.BLSPubKey, want.BLSPubKey) || !bytes.Equal(got.MLDSAPubKey, want.MLDSAPubKey) {
+		return nil, nil, fmt.Errorf("seed for %q does not match its published validator identity", id)
+	}
+	return kp, out, nil
+}
+
+// runIdentity prints the public validator identity for the seed on stdin.
+func runIdentity(args []string) {
+	fs := flag.NewFlagSet("identity", flag.ExitOnError)
+	id := fs.String("id", "", "member ID")
+	_ = fs.Parse(args)
+	seed, err := io.ReadAll(io.LimitReader(os.Stdin, 4096))
+	if err != nil || *id == "" {
+		fmt.Fprintln(os.Stderr, "usage: quasarkeeper identity --id <member> < seed")
+		os.Exit(2)
+	}
+	kp, err := quasarkeeper.DeriveValidatorKeyPair(bytes.TrimSpace(seed), *id, "")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	_ = json.NewEncoder(os.Stdout).Encode(kp.Identity())
+}
+
+// statusMux serves health and read-only status on the pod address. It has no
+// route that changes state.
+func statusMux(srv *quasarkeeper.Server) *http.ServeMux {
+	mux := http.NewServeMux()
+	statusHandler := func(w http.ResponseWriter, _ *http.Request) {
+		st := srv.Engine().Status()
+		znodes, ephs, approxBytes := srv.Engine().Tree().Stats()
+		payload := map[string]any{
+			"node_id":        st.NodeID,
+			"leader_id":      st.LeaderID,
+			"is_leader":      st.IsLeader,
+			"epoch":          st.Epoch,
+			"height":         st.Height,
+			"zxid":           st.Zxid,
+			"validators":     st.Validators,
+			"threshold":      st.Threshold,
+			"quorum_healthy": st.QuorumHealthy,
+			"lag":            st.Lag,
+			"ready":          st.Ready,
+			"halted":         st.Halted,
+			"empty":          st.Empty,
+			"legacy_peers":   st.LegacyPeers,
+			"pure_pq":        st.PurePQ,
+			"crypto":         st.Crypto,
+			"znode_count":    znodes,
+			"ephemerals":     ephs,
+			"data_bytes":     approxBytes,
+			"state_hash":     st.StateHash,
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if !st.Ready {
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}
+		_ = json.NewEncoder(w).Encode(payload)
+	}
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
+		if srv.Engine().Status().Halted {
+			http.Error(w, "halted", http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok\n"))
+	})
+	mux.HandleFunc("/readyz", statusHandler)
+	mux.HandleFunc("/admin/status", statusHandler)
+	return mux
+}
+
+// adminMux serves the writes that bypass the client protocol. It is only ever
+// bound to the loopback listener, so a request has to come from inside the pod.
+func adminMux(srv *quasarkeeper.Server) *http.ServeMux {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/admin/import-batch", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		var body io.Reader = r.Body
+		if strings.EqualFold(r.Header.Get("Content-Encoding"), "gzip") {
+			gr, gerr := gzip.NewReader(r.Body)
+			if gerr != nil {
+				http.Error(w, "invalid gzip: "+gerr.Error(), http.StatusBadRequest)
+				return
+			}
+			defer gr.Close()
+			body = gr
+		}
+		var batch quasarkeeper.ImportBatch
+		if err := json.NewDecoder(body).Decode(&batch); err != nil {
+			http.Error(w, "invalid JSON: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+		defer cancel()
+		resp, err := srv.Engine().Submit(ctx, quasarkeeper.Mutation{
+			Kind:        quasarkeeper.MutImportBatch,
+			ImportBatch: &batch,
+		})
+		if err != nil {
+			http.Error(w, "quasar commit failed: "+err.Error(), http.StatusInternalServerError)
+			return
+		}
+		znodes, _, _ := srv.Engine().Tree().Stats()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ok":          true,
+			"zxid":        resp.Zxid,
+			"znode_count": znodes,
+			"imported":    len(batch.Nodes),
+			"compacted":   batch.Compact,
+		})
+	})
+	return mux
+}
+
+// pkiBundle is a keeper-only certificate authority and one certificate per
+// member, each member's common name its ID. Nothing else holds a certificate
+// from this authority, so the CA alone says "member of this keeper".
+type pkiBundle struct {
+	CA      string                       `json:"ca.crt"`
+	Members map[string]map[string]string `json:"members"`
+}
+
+func mintPKI(ids []string) (*pkiBundle, error) {
+	pki, err := quasarkeeper.GeneratePurePQClusterPKI(ids, "")
+	if err != nil {
+		return nil, err
+	}
+	b := &pkiBundle{
+		CA:      string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: pki.CACert.Raw})),
+		Members: make(map[string]map[string]string, len(ids)),
+	}
+	for _, id := range ids {
+		c := pki.Certs[id]
+		key, err := x509.MarshalPKCS8PrivateKey(c.PrivateKey)
+		if err != nil {
+			return nil, err
+		}
+		var chain []byte
+		for _, der := range c.Certificate {
+			chain = append(chain, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})...)
+		}
+		b.Members[id] = map[string]string{
+			"tls.crt": string(chain),
+			"tls.key": string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: key})),
+		}
+	}
+	return b, nil
+}
+
+// runPKI prints a new keeper CA and member certificates as JSON on stdout. The
+// output goes straight to KMS; this command writes no file.
+func runPKI(args []string) {
+	fs := flag.NewFlagSet("pki", flag.ExitOnError)
+	ids := fs.String("ids", "", "comma-separated member IDs")
+	_ = fs.Parse(args)
+	list := strings.Split(*ids, ",")
+	if *ids == "" {
+		fmt.Fprintln(os.Stderr, "usage: quasarkeeper pki --ids quasarkeeper-0,quasarkeeper-1,quasarkeeper-2")
+		os.Exit(2)
+	}
+	b, err := mintPKI(list)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	_ = json.NewEncoder(os.Stdout).Encode(b)
 }
