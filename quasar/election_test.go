@@ -462,8 +462,8 @@ func TestPreVoteDecisions(t *testing.T) {
 	v.nextElection = time.Now().Add(time.Hour)
 	v.mu.Unlock()
 
-	probe := func(epoch, height uint64) viewChangeResp {
-		resp, err := v.handleZAPPreVote(context.Background(), "q-x", mustMsg(t, ZAPOpPreVote, encodeViewChangeReq(&viewChangeReq{CandidateID: "q-x", Epoch: epoch, Height: height})))
+	probe := func(epoch, height, lastEpoch uint64) viewChangeResp {
+		resp, err := v.handleZAPPreVote(context.Background(), "q-x", mustMsg(t, ZAPOpPreVote, encodeViewChangeReq(&viewChangeReq{Epoch: epoch, Height: height, LastEpoch: lastEpoch})))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -480,18 +480,20 @@ func TestPreVoteDecisions(t *testing.T) {
 	st := v.Status()
 	v.mu.Lock()
 	v.lastLeaderPing = time.Now().Add(-time.Hour) // leader considered dead
+	lastEp := v.lastEntryEpoch
 	v.mu.Unlock()
 
 	cases := []struct {
-		name          string
-		epoch, height uint64
-		leaderLive    bool
-		want          bool
+		name                     string
+		epoch, height, lastEpoch uint64
+		leaderLive               bool
+		want                     bool
 	}{
-		{"ahead, caught up, no leader", st.Epoch + 1, st.Height, false, true},
-		{"behind on log", st.Epoch + 1, st.Height - 1, false, false},
-		{"epoch not ahead", st.Epoch, st.Height, false, false},
-		{"live leader", st.Epoch + 1, st.Height, true, false},
+		{"ahead, caught up, no leader", st.Epoch + 1, st.Height, lastEp, false, true},
+		{"behind on log", st.Epoch + 1, st.Height - 1, lastEp, false, false},
+		{"same height, older last epoch", st.Epoch + 1, st.Height, lastEp - 1, false, false},
+		{"epoch not ahead", st.Epoch, st.Height, lastEp, false, false},
+		{"live leader", st.Epoch + 1, st.Height, lastEp, true, false},
 	}
 	for _, c := range cases {
 		v.mu.Lock()
@@ -501,7 +503,7 @@ func TestPreVoteDecisions(t *testing.T) {
 			v.lastLeaderPing = time.Now().Add(-time.Hour)
 		}
 		v.mu.Unlock()
-		if got := probe(c.epoch, c.height).Granted; got != c.want {
+		if got := probe(c.epoch, c.height, c.lastEpoch).Granted; got != c.want {
 			t.Errorf("%s: granted=%v want %v", c.name, got, c.want)
 		}
 	}
@@ -517,6 +519,7 @@ func TestReadyNeedsLeaderAndBoundedLag(t *testing.T) {
 	engines, _ := startThrottledCluster(t, false)
 	leader, _, followers := roles(t, engines)
 	f := followers[0]
+	lid := leader.cfg.NodeID
 	commitN(t, f, 2)
 	leader.Stop()
 	followers[1].Stop()
@@ -531,16 +534,16 @@ func TestReadyNeedsLeaderAndBoundedLag(t *testing.T) {
 		f.mu.Unlock()
 		return f.Status()
 	}
-	if st := set("q-0", time.Now(), h+readyLagBound); !st.Ready {
+	if st := set(lid, time.Now(), h+readyLagBound); !st.Ready {
 		t.Fatalf("lag at the bound must be ready: %+v", st)
 	}
-	if st := set("q-0", time.Now(), h+readyLagBound+1); st.Ready || !st.QuorumHealthy {
+	if st := set(lid, time.Now(), h+readyLagBound+1); st.Ready || !st.QuorumHealthy {
 		t.Fatalf("lag past the bound: ready=%v healthy=%v", st.Ready, st.QuorumHealthy)
 	}
 	if st := set("", time.Now(), h); st.Ready {
 		t.Fatal("ready without a known leader")
 	}
-	if st := set("q-0", time.Now().Add(-time.Hour), h); st.Ready {
+	if st := set(lid, time.Now().Add(-time.Hour), h); st.Ready {
 		t.Fatal("ready with a silent leader")
 	}
 }

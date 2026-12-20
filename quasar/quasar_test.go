@@ -461,6 +461,7 @@ func TestNativePipelinedPurePQZAPClient(t *testing.T) {
 		}
 		n, err := New(Config{
 			NodeID:            id,
+			ClientDoor:        true,
 			ZAPAddr:           addrs[i],
 			Domain:            quasarha.DomainDataDatastore,
 			AnchorChainID:     HanzoNetworkChainID,

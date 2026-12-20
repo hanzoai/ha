@@ -47,6 +47,17 @@ ha (root, zero external deps)
 - `DomainCD` (`0x4841000C`) — Hanzo CD continuous delivery controller (`/hanzo/ha/cd/controller`, ZAP 8081)
 - `DomainBridge` (`0x4841000D`) — Hanzo Bridge cross-chain writer lease (`/hanzo/ha/bridge/writer`, ZAP 9658)
 
+## Quasar durability and identity (`quasar/`, `quasarkeeper/`, `cmd/quasarkeeper/`)
+
+- **Acceptor.** A member fsyncs a proposal (`quasar.wal` record type 2) before it signs; one accepted proposal per height; the leader returns success only on a threshold of signatures, so every success is on a quorum's disks. Any failure after a proposal is sent returns `ErrOutcomeUnknown` (callers must not retry it as a new write). A new leader commits the proposal it inherited before it serves a read.
+- **Vote.** `(epoch, votedFor)` lives in `quasar.state`, fsynced before a vote is granted, a leader is followed, or an epoch is adopted. A member signs a proposal only from the leader it voted for in that epoch. A candidate must be at least as current as the voter, by (accepted height, epoch of the last entry).
+- **Identity.** A peer is the ZAP sender, never a name in a payload, and the TLS leaf CN must name a validator. The ZAP handshake id is self-declared and not bound to the CN in the transport; a compromised member can still claim leadership as itself, and a vote proof on the heartbeat would close that.
+- **Empty members.** A node with no log and no word from a peer that has one does not vote or lead; it syncs from any peer with height above zero, and a fresh cluster bootstraps only when every member answers empty.
+- **Storage failure.** A WAL write or sync failure is sticky and halts the node (`/healthz` 503, `ErrHalted`). Replay fails on a gap in heights or a broken `PrevHash` chain. A snapshot can never replace a newer one (`walTicket`).
+- **Upgrade.** `quasarkeeper.upgradeLegacy` converts a v1.2.4 data directory at open and keeps the old files in `legacy/`; the wire has a magic prefix, so v1.2.4 and this build never form a quorum, and the roll is a stop and start (runbook `lan-ha.md`).
+- **Keys.** `cmd/quasarkeeper` reads each member's seed, certificate and key from Hanzo KMS with its pod identity (`/quasarkeeper/members/<id>/{seed,tls.crt,tls.key}`, `/quasarkeeper/shared/{ca.crt,validators}`); `quasarkeeper pki` and `quasarkeeper identity` produce what goes there. Writes outside the client protocol (`/admin/import-batch`) are on `127.0.0.1:8081` only.
+- **Tests.** `quasar/safety_test.go` and `durable_test.go` hold the interleavings; `quasarkeeper/testdata/v1.2.4` was written by the v1.2.4 engine itself.
+
 ## Testing Gate (`hanzo.yml`)
 
 ```bash

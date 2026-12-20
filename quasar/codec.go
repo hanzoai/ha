@@ -6,6 +6,7 @@
 package quasar
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
@@ -58,13 +59,26 @@ const (
 	zapObjectSize   = 8
 )
 
+// wireMagic leads every consensus payload. The v1.2.4 wire carried JSON, which
+// begins with '{'; a payload that does not begin with the magic is refused
+// without effect, so members of two protocol generations can never form a quorum.
+var wireMagic = [4]byte{'Q', 'S', 'W', 2}
+
+// errLegacyWire marks a payload from a v1.2.4 member.
+var errLegacyWire = errors.New("quasar: peer speaks the v1.2.4 JSON wire")
+
+var errBadWire = errors.New("quasar: payload lacks the wire magic")
+
 // encodeZAPRaw wraps binary payload bytes in a pooled ZAP Version2 frame with
 // opcode in flags. Callers own the returned *zap.Message; Builder is returned
 // to lux.network/zap's pool immediately after copying out the finished frame.
 func encodeZAPRaw(op uint16, payload []byte) (*zap.Message, error) {
+	framed := make([]byte, 0, len(wireMagic)+len(payload))
+	framed = append(framed, wireMagic[:]...)
+	framed = append(framed, payload...)
 	b := zap.GetBuilder()
 	ob := b.StartObject(zapObjectSize)
-	ob.SetBytes(zapPayloadField, payload)
+	ob.SetBytes(zapPayloadField, framed)
 	ob.FinishAsRoot()
 	frame := b.FinishWithFlags(op << 8)
 	// Copy out before returning Builder to zap's pool (per zap.GetBuilder contract).
@@ -82,7 +96,13 @@ func decodeZAPRaw(msg *zap.Message) ([]byte, error) {
 	if len(raw) == 0 {
 		return nil, errors.New("quasar: empty ZAP payload")
 	}
-	return raw, nil
+	if len(raw) < len(wireMagic) || !bytes.Equal(raw[:len(wireMagic)], wireMagic[:]) {
+		if raw[0] == '{' {
+			return nil, errLegacyWire
+		}
+		return nil, errBadWire
+	}
+	return raw[len(wireMagic):], nil
 }
 
 // --- Binary primitive helpers ---
@@ -168,6 +188,19 @@ func (r *binReader) bytesCopy() ([]byte, error) {
 	return out, nil
 }
 
+// count reads a u32 element count and rejects one that the bytes left cannot
+// hold at minElem bytes apiece, so a hostile count never sizes an allocation.
+func (r *binReader) count(minElem int) (uint32, error) {
+	n, err := r.u32()
+	if err != nil {
+		return 0, err
+	}
+	if uint64(n)*uint64(minElem) > uint64(len(r.b)-r.pos) {
+		return 0, errors.New("quasar: element count exceeds payload")
+	}
+	return n, nil
+}
+
 func (r *binReader) str() (string, error) {
 	n, err := r.u32()
 	if err != nil {
@@ -236,7 +269,7 @@ func readQuasarCert(r *binReader) (QuasarCert, error) {
 	if c.AggregateBLS, err = r.bytesCopy(); err != nil {
 		return c, err
 	}
-	n, err := r.u32()
+	n, err := r.count(8)
 	if err != nil {
 		return c, err
 	}
@@ -288,7 +321,7 @@ func readCommittedEntry(r *binReader) (CommittedEntry, error) {
 	if e.Payload, err = r.bytesCopy(); err != nil {
 		return e, err
 	}
-	bn, err := r.u32()
+	bn, err := r.count(4)
 	if err != nil {
 		return e, err
 	}
@@ -317,7 +350,6 @@ func encodeProposeReq(req *proposeReq) []byte {
 	dst = binary.BigEndian.AppendUint64(dst, req.Height)
 	dst = binary.BigEndian.AppendUint64(dst, uint64(req.TimestampMs))
 	dst = append(dst, req.PrevHash[:]...)
-	dst = appendString(dst, req.ProposerID)
 	dst = appendBytes(dst, req.Payload)
 	dst = binary.BigEndian.AppendUint32(dst, uint32(len(req.Batch)))
 	for _, b := range req.Batch {
@@ -344,13 +376,10 @@ func decodeProposeReq(raw []byte) (proposeReq, error) {
 	if req.PrevHash, err = r.hash32(); err != nil {
 		return req, err
 	}
-	if req.ProposerID, err = r.str(); err != nil {
-		return req, err
-	}
 	if req.Payload, err = r.bytesCopy(); err != nil {
 		return req, err
 	}
-	bn, err := r.u32()
+	bn, err := r.count(4)
 	if err != nil {
 		return req, err
 	}
@@ -430,8 +459,7 @@ func decodeFinalizedAck(raw []byte) (finalizedAck, error) {
 }
 
 func encodeHeartbeatReq(req *heartbeatReq) []byte {
-	dst := make([]byte, 0, 64+len(req.LeaderID))
-	dst = appendString(dst, req.LeaderID)
+	dst := make([]byte, 0, 48)
 	dst = binary.BigEndian.AppendUint64(dst, req.Epoch)
 	dst = binary.BigEndian.AppendUint64(dst, req.Height)
 	dst = append(dst, req.StateHash[:]...)
@@ -442,9 +470,6 @@ func decodeHeartbeatReq(raw []byte) (heartbeatReq, error) {
 	r := binReader{b: raw}
 	var req heartbeatReq
 	var err error
-	if req.LeaderID, err = r.str(); err != nil {
-		return req, err
-	}
 	if req.Epoch, err = r.u64(); err != nil {
 		return req, err
 	}
@@ -518,10 +543,10 @@ func decodeReadIndexResp(raw []byte) (readIndexResp, error) {
 }
 
 func encodeViewChangeReq(req *viewChangeReq) []byte {
-	dst := make([]byte, 0, 32+len(req.CandidateID))
-	dst = appendString(dst, req.CandidateID)
+	dst := make([]byte, 0, 24)
 	dst = binary.BigEndian.AppendUint64(dst, req.Epoch)
 	dst = binary.BigEndian.AppendUint64(dst, req.Height)
+	dst = binary.BigEndian.AppendUint64(dst, req.LastEpoch)
 	return dst
 }
 
@@ -529,13 +554,13 @@ func decodeViewChangeReq(raw []byte) (viewChangeReq, error) {
 	r := binReader{b: raw}
 	var req viewChangeReq
 	var err error
-	if req.CandidateID, err = r.str(); err != nil {
-		return req, err
-	}
 	if req.Epoch, err = r.u64(); err != nil {
 		return req, err
 	}
 	if req.Height, err = r.u64(); err != nil {
+		return req, err
+	}
+	if req.LastEpoch, err = r.u64(); err != nil {
 		return req, err
 	}
 	return req, nil
@@ -547,6 +572,7 @@ func encodeViewChangeResp(resp *viewChangeResp) []byte {
 	dst = appendString(dst, resp.NodeID)
 	dst = binary.BigEndian.AppendUint64(dst, resp.Epoch)
 	dst = binary.BigEndian.AppendUint64(dst, resp.Height)
+	dst = binary.BigEndian.AppendUint64(dst, resp.LastEpoch)
 	dst = appendBytes(dst, resp.SigBLS)
 	dst = appendBytes(dst, resp.SigMLDSA)
 	return dst
@@ -566,6 +592,9 @@ func decodeViewChangeResp(raw []byte) (viewChangeResp, error) {
 		return resp, err
 	}
 	if resp.Height, err = r.u64(); err != nil {
+		return resp, err
+	}
+	if resp.LastEpoch, err = r.u64(); err != nil {
 		return resp, err
 	}
 	if resp.SigBLS, err = r.bytesCopy(); err != nil {
@@ -598,7 +627,7 @@ func decodeForwardReq(raw []byte) (forwardReq, error) {
 	if req.Payload, err = r.bytesCopy(); err != nil {
 		return req, err
 	}
-	bn, err := r.u32()
+	bn, err := r.count(4)
 	if err != nil {
 		return req, err
 	}
@@ -647,7 +676,7 @@ func decodeForwardResp(raw []byte) (forwardResp, error) {
 	if resp.Err, err = r.str(); err != nil {
 		return resp, err
 	}
-	rn, err := r.u32()
+	rn, err := r.count(8)
 	if err != nil {
 		return resp, err
 	}
@@ -709,6 +738,7 @@ func decodeSyncReq(raw []byte) (syncReq, error) {
 func encodeSyncResp(resp *syncResp) []byte {
 	dst := make([]byte, 0, 128+len(resp.SnapChunk))
 	dst = appendBool(dst, resp.NeedSnapshot)
+	dst = appendBool(dst, resp.Building)
 	dst = binary.BigEndian.AppendUint64(dst, resp.SnapHeight)
 	dst = binary.BigEndian.AppendUint64(dst, resp.SnapEpoch)
 	dst = append(dst, resp.SnapLastHash[:]...)
@@ -729,6 +759,9 @@ func decodeSyncResp(raw []byte) (syncResp, error) {
 	var resp syncResp
 	var err error
 	if resp.NeedSnapshot, err = r.boolVal(); err != nil {
+		return resp, err
+	}
+	if resp.Building, err = r.boolVal(); err != nil {
 		return resp, err
 	}
 	if resp.SnapHeight, err = r.u64(); err != nil {
@@ -759,7 +792,7 @@ func decodeSyncResp(raw []byte) (syncResp, error) {
 	if resp.HasMore, err = r.boolVal(); err != nil {
 		return resp, err
 	}
-	en, err := r.u32()
+	en, err := r.count(100)
 	if err != nil {
 		return resp, err
 	}
@@ -774,14 +807,17 @@ func decodeSyncResp(raw []byte) (syncResp, error) {
 	return resp, nil
 }
 
-// computeEntryHash computes a deterministic SHA-256 digest over height,
-// timestamp, single payload, and batch items using a pooled SHA-256 hasher.
-func computeEntryHash(height uint64, tsMs int64, payload []byte, batch [][]byte) [32]byte {
+// computeEntryHash computes a deterministic SHA-256 digest over the previous
+// entry's hash, height, timestamp, single payload, and batch items using a
+// pooled SHA-256 hasher. Binding prev makes every certificate vouch for the
+// whole history before it.
+func computeEntryHash(prev [32]byte, height uint64, tsMs int64, payload []byte, batch [][]byte) [32]byte {
 	h := sha256Pool.Get().(hash.Hash)
 	h.Reset()
 	defer sha256Pool.Put(h)
 
-	_, _ = h.Write([]byte("hanzo/ha/quasar/entry/v1:"))
+	_, _ = h.Write([]byte("hanzo/ha/quasar/entry/v2:"))
+	_, _ = h.Write(prev[:])
 	var hdr [24]byte
 	binary.BigEndian.PutUint64(hdr[0:8], height)
 	binary.BigEndian.PutUint64(hdr[8:16], uint64(tsMs))

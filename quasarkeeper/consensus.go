@@ -47,8 +47,8 @@ type (
 )
 
 // DeriveValidatorKeyPair delegates deterministic BLS+ML-DSA-65 key derivation to quasar.
-func DeriveValidatorKeyPair(clusterSeed []byte, nodeID, zapAddr string) (*ValidatorKeyPair, error) {
-	return quasar.DeriveValidatorKeyPair(clusterSeed, nodeID, zapAddr)
+func DeriveValidatorKeyPair(memberSeed []byte, nodeID, zapAddr string) (*ValidatorKeyPair, error) {
+	return quasar.DeriveValidatorKeyPair(memberSeed, nodeID, zapAddr)
 }
 
 // GenerateValidatorKeyPair delegates fresh BLS+ML-DSA-65 key generation to quasar.
@@ -89,6 +89,9 @@ type StatusSnapshot struct {
 	QuorumHealthy bool
 	Lag           uint64
 	Ready         bool
+	Halted        bool
+	Empty         bool
+	LegacyPeers   []string
 	PurePQ        bool
 	Crypto        string
 }
@@ -232,6 +235,11 @@ type Engine struct {
 	watches *watchManager
 	nodeID  string
 
+	// touches are session touches waiting to be sent to the leader, one batch
+	// per flush instead of one call per client request.
+	touchMu sync.Mutex
+	touches map[int64]struct{}
+
 	ctx    context.Context
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
@@ -239,6 +247,11 @@ type Engine struct {
 
 // NewEngine constructs a thin ZooKeeper consensus Engine backed by Quasar.
 func NewEngine(cfg EngineConfig) (*Engine, error) {
+	if cfg.DataDir != "" {
+		if err := upgradeLegacy(cfg.DataDir, cfg.Logger); err != nil {
+			return nil, err
+		}
+	}
 	tree := NewTree()
 	watches := newWatchManager()
 	sm := newTreeStateMachine(tree, watches)
@@ -281,6 +294,7 @@ func NewEngine(cfg EngineConfig) (*Engine, error) {
 		tree:    tree,
 		watches: watches,
 		nodeID:  cfg.NodeID,
+		touches: make(map[int64]struct{}),
 		ctx:     ctx,
 		cancel:  cancel,
 	}
@@ -312,8 +326,9 @@ func (e *Engine) Start() error {
 	if err := e.core.Start(); err != nil {
 		return err
 	}
-	e.wg.Add(1)
+	e.wg.Add(2)
 	go e.sessionReaperLoop()
+	go e.touchFlushLoop()
 	return nil
 }
 
@@ -349,6 +364,9 @@ func (e *Engine) Status() StatusSnapshot {
 		QuorumHealthy: st.QuorumHealthy,
 		Lag:           st.Lag,
 		Ready:         st.Ready,
+		Halted:        st.Halted,
+		Empty:         st.Empty,
+		LegacyPeers:   st.LegacyPeers,
 		PurePQ:        st.PurePQ,
 		Crypto:        st.Crypto,
 	}
@@ -405,15 +423,39 @@ func (e *Engine) touchSession(sessionID int64) {
 	e.sm.sessionLastTouch[sessionID] = time.Now()
 	e.sm.sessMu.Unlock()
 
-	st := e.core.Status()
-	if st.LeaderID != "" && st.LeaderID != e.nodeID {
-		go func(lid string, sid int64) {
-			var buf [8]byte
-			binary.BigEndian.PutUint64(buf[:], uint64(sid))
+	e.touchMu.Lock()
+	e.touches[sessionID] = struct{}{}
+	e.touchMu.Unlock()
+}
+
+// touchFlushLoop sends the pending session touches to the leader in one call.
+func (e *Engine) touchFlushLoop() {
+	defer e.wg.Done()
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-e.ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		e.touchMu.Lock()
+		if len(e.touches) == 0 {
+			e.touchMu.Unlock()
+			continue
+		}
+		buf := make([]byte, 0, 8*len(e.touches))
+		for sid := range e.touches {
+			buf = binary.BigEndian.AppendUint64(buf, uint64(sid))
+		}
+		e.touches = make(map[int64]struct{})
+		e.touchMu.Unlock()
+
+		if lid := e.core.Status().LeaderID; lid != "" && lid != e.nodeID {
 			rctx, cancel := context.WithTimeout(e.ctx, time.Second)
-			defer cancel()
-			_, _ = e.core.CallPeerRaw(rctx, lid, ZAPOpSessionTouch, buf[:])
-		}(st.LeaderID, sessionID)
+			_, _ = e.core.CallPeerRaw(rctx, lid, ZAPOpSessionTouch, buf)
+			cancel()
+		}
 	}
 }
 

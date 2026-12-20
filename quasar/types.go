@@ -19,7 +19,6 @@
 package quasar
 
 import (
-	"bytes"
 	"context"
 	stdmldsa "crypto/mldsa"
 	"crypto/rand"
@@ -36,7 +35,6 @@ import (
 	"time"
 
 	"lux.network/crypto/bls"
-	"lux.network/crypto/mldsa"
 
 	"hanzo.ai/ha/kine"
 	"hanzo.ai/ha/quasarha"
@@ -57,6 +55,13 @@ var (
 	ErrNotLeader = errors.New("quasar: node is not active quasar proposer")
 	// ErrClosed is returned when operations target a stopped Quasar.
 	ErrClosed = errors.New("quasar: engine closed")
+	// ErrOutcomeUnknown is returned when a proposal was sent to the validators
+	// and no quorum answer arrived in time. The entry may still commit later,
+	// so the caller must treat the write as neither applied nor rejected.
+	ErrOutcomeUnknown = errors.New("quasar: commit outcome unknown")
+	// ErrHalted is returned once the node has stopped on a storage failure; it
+	// takes no further part in consensus until restarted.
+	ErrHalted = errors.New("quasar: node halted on storage failure")
 )
 
 // ValidatorIdentity holds a validator's public BLS-12-381 and FIPS 204 ML-DSA-65 keys.
@@ -73,31 +78,30 @@ type ValidatorKeyPair struct {
 	ZAPAddr   string
 	BLSSec    *bls.SecretKey
 	BLSPub    *bls.PublicKey
-	MLDSAPriv *mldsa.PrivateKey
-	MLDSAPub  *mldsa.PublicKey
+	MLDSAPriv *stdmldsa.PrivateKey
+	MLDSAPub  *stdmldsa.PublicKey
 }
 
 // DeriveValidatorKeyPair deterministically derives a BLS-12-381 and FIPS 204
-// ML-DSA-65 keypair for nodeID from a shared cluster seed so all StatefulSet
-// peers independently compute the exact same committed validator set at boot
-// and across restarts.
-func DeriveValidatorKeyPair(clusterSeed []byte, nodeID, zapAddr string) (*ValidatorKeyPair, error) {
-	if len(clusterSeed) == 0 || nodeID == "" {
-		return nil, errors.New("quasar: clusterSeed and nodeID are required")
+// ML-DSA-65 keypair for nodeID from that member's own secret seed, so a member
+// keeps the same keys across restarts and no member can compute another's.
+func DeriveValidatorKeyPair(memberSeed []byte, nodeID, zapAddr string) (*ValidatorKeyPair, error) {
+	if len(memberSeed) < 32 || nodeID == "" {
+		return nil, errors.New("quasar: a member seed of at least 32 bytes and a nodeID are required")
 	}
-	blsIn := append([]byte("hanzo/quasarkeeper/bls/v1:"+nodeID+":"), clusterSeed...)
+	blsIn := append([]byte("hanzo/quasarkeeper/bls/v1:"+nodeID+":"), memberSeed...)
 	blsSeed := sha256.Sum256(blsIn)
 	blsSec, err := bls.SecretKeyFromSeed(blsSeed[:])
 	if err != nil {
 		return nil, fmt.Errorf("quasar: derive BLS key: %w", err)
 	}
-	mlIn := append([]byte("hanzo/quasarkeeper/mldsa65/v1:"+nodeID+":"), clusterSeed...)
+	mlIn := append([]byte("hanzo/quasarkeeper/mldsa65/v1:"+nodeID+":"), memberSeed...)
 	mlSeed := sha256.Sum256(mlIn)
-	mlPriv, err := mldsa.GenerateKey(bytes.NewReader(mlSeed[:]), mldsa.MLDSA65)
+	mlPriv, err := stdmldsa.NewPrivateKey(stdmldsa.MLDSA65(), mlSeed[:])
 	if err != nil {
 		return nil, fmt.Errorf("quasar: derive ML-DSA-65 key: %w", err)
 	}
-	mlPub := mlPriv.Public().(*mldsa.PublicKey)
+	mlPub := mlPriv.PublicKey()
 	return &ValidatorKeyPair{
 		NodeID:    nodeID,
 		ZAPAddr:   zapAddr,
@@ -115,11 +119,11 @@ func GenerateValidatorKeyPair(nodeID, zapAddr string) (*ValidatorKeyPair, error)
 	if err != nil {
 		return nil, fmt.Errorf("quasar: generate BLS key: %w", err)
 	}
-	mlPriv, err := mldsa.GenerateKey(rand.Reader, mldsa.MLDSA65)
+	mlPriv, err := stdmldsa.GenerateKey(stdmldsa.MLDSA65())
 	if err != nil {
 		return nil, fmt.Errorf("quasar: generate ML-DSA-65 key: %w", err)
 	}
-	mlPub := mlPriv.Public().(*mldsa.PublicKey)
+	mlPub := mlPriv.PublicKey()
 	return &ValidatorKeyPair{
 		NodeID:    nodeID,
 		ZAPAddr:   zapAddr,
@@ -436,6 +440,10 @@ type Config struct {
 	AnchorObserver    AnchorObserver
 	Logger            *slog.Logger
 	ServiceType       string // optional ZAP service type override
+	// ClientDoor serves the pipelined ZAP client operations (apply, linearizable
+	// read, watch) on the peer port. Off by default: a peer port that accepts
+	// client writes is a second write path next to the frontend's own.
+	ClientDoor bool
 }
 
 // StatusSnapshot reports live Quasar health and cryptographic posture.
@@ -454,8 +462,17 @@ type StatusSnapshot struct {
 	QuorumHealthy bool
 	// Lag is how many committed entries this follower trails the leader by.
 	Lag uint64
-	// Ready is QuorumHealthy with a known leader and Lag within the readiness bound.
-	Ready         bool
+	// Ready is QuorumHealthy with a known leader and Lag within the readiness
+	// bound, on a node that is neither halted, nor empty without proof that the
+	// whole cluster is, nor hearing legacy-protocol peers.
+	Ready bool
+	// Halted is true after a storage failure; the node must be restarted.
+	Halted bool
+	// Empty is true while the node holds no state and has not yet learned that
+	// every validator is empty too; it neither votes nor leads.
+	Empty bool
+	// LegacyPeers lists validators recently heard speaking the v1.2.4 wire.
+	LegacyPeers   []string
 	PurePQ        bool
 	Crypto        string
 	Domain        quasarha.Domain
