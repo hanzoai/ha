@@ -1,10 +1,21 @@
 # Canonical CI/CD config for hanzoai/ha — the one file both the hanzoai/ci
 # reusable (.hanzo/workflows/cicd.yml) and platform.hanzo.ai read.
 #
-# A Go module (leader election, fencing tokens, membership). It ships from a tag
-# to proxy.golang.org and builds no image, so there is no `images:` and no
-# `deploy:` — only a gate.
+# A Go module (leader election, fencing tokens, membership) that ships from a tag
+# to proxy.golang.org, and the quasar binary (cmd/quasar), which ships as an
+# image from the same tag. `images:` builds it for both architectures the
+# estate runs; there is no `deploy:`, since universe pins the image by digest
+# and deploys it.
 #
+# TAGS: `sha-<sha7>-amd64` on every main push, and the bare semver on a cut v*
+# tag. Pin the digest in universe, never the tag.
+images:
+  - name: quasar
+    repo: ghcr.io/hanzoai/quasar
+    dockerfile: Dockerfile
+    context: .
+    platforms: [linux/amd64, linux/arm64]
+
 # `-race` is not decoration here: everything in this package is concurrency
 # primitives, so a data race IS the bug class it exists to prevent, and the race
 # detector is the only thing that sees it. `-count=1` keeps the result from being
