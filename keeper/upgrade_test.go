@@ -295,6 +295,27 @@ func TestUpgradeV124ReproducesOldState(t *testing.T) {
 	}
 }
 
+// Upgrade, the dry run on a copy, reports the height and state hash each old
+// member held, so they can be compared with what the live member says before it
+// stops.
+func TestUpgradeReportsWhatTheOldEngineHeld(t *testing.T) {
+	m := loadManifest(t)
+	for i, want := range m.Members {
+		dir := t.TempDir()
+		copyDir(t, filepath.Join(fixtureDir, fmt.Sprintf("member-%d", i)), dir)
+		height, sh, err := Upgrade(dir, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		if err != nil {
+			t.Fatalf("%s: %v", want.ID, err)
+		}
+		if height != want.Height || hex.EncodeToString(sh[:]) != want.Hash {
+			t.Errorf("%s: Upgrade reports height %d hash %x, the old engine held %d %s", want.ID, height, sh, want.Height, want.Hash)
+		}
+	}
+	if _, _, err := Upgrade(t.TempDir(), nil); err == nil {
+		t.Error("Upgrade of a directory with no data reported success")
+	}
+}
+
 // An upgrade that cannot prove the old state leaves the old files in place and
 // the node refuses to start; it never starts empty.
 func TestUpgradeFailureKeepsOldFilesAndRefusesToStart(t *testing.T) {

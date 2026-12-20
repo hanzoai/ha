@@ -49,6 +49,24 @@ type legacyEntry struct {
 	StateHash [32]byte `json:"state_hash,omitempty"`
 }
 
+// Upgrade converts the v1.2.4 data directory dir to the current format, as the
+// server does when it opens one, and returns the height and state hash of the
+// snapshot the directory then holds. It is for a copy of a live directory, to
+// see what the conversion yields before any member stops.
+func Upgrade(dir string, logger *slog.Logger) (height uint64, stateHash [32]byte, err error) {
+	if err := upgradeLegacy(dir, logger); err != nil {
+		return 0, stateHash, err
+	}
+	snap, err := quasar.ReadSnapshotFile(dir)
+	if err != nil {
+		return 0, stateHash, err
+	}
+	if snap == nil {
+		return 0, stateHash, fmt.Errorf("keeper: %s holds no legacy data to upgrade and no upgraded snapshot", dir)
+	}
+	return snap.LastHeight, snap.StateHash, nil
+}
+
 // upgradeLegacy converts a v1.2.4 data directory to the current format in
 // place and is a no-op when none is present. It replays the old files exactly
 // as v1.2.4 did, checks the result against the state hash the old log recorded,

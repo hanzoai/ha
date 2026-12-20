@@ -53,6 +53,9 @@ func main() {
 		case "check":
 			runCheck(os.Args[2:])
 			return
+		case "upgrade":
+			runUpgrade(os.Args[2:])
+			return
 		}
 	}
 	runServer(os.Args[1:])
@@ -366,6 +369,26 @@ func loadMemberKeys(ctx context.Context, kms *kmsClient, dir, id string, peers m
 		return nil, nil, nil, err
 	}
 	return tlsCfg, kp, validators, nil
+}
+
+// runUpgrade converts a copy of a v1.2.4 data directory exactly as the server
+// does when it opens one, and prints the height and state hash the copy holds
+// afterwards, to compare with what the live member reports. Run it on a copy
+// only: it moves the old files aside.
+func runUpgrade(args []string) {
+	fs := flag.NewFlagSet("upgrade", flag.ExitOnError)
+	dir := fs.String("data-dir", "", "copy of a v1.2.4 data directory")
+	_ = fs.Parse(args)
+	if *dir == "" {
+		fmt.Fprintln(os.Stderr, "usage: quasar upgrade --data-dir <copy of a v1.2.4 data directory>")
+		os.Exit(2)
+	}
+	height, sh, err := keeper.Upgrade(*dir, slog.New(slog.NewTextHandler(os.Stderr, nil)))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "upgrade: %v\n", err)
+		os.Exit(1)
+	}
+	fmt.Printf("height=%d state_hash=%x\n", height, sh)
 }
 
 // runCheck loads every member's keys from KMS as this pod and verifies them, so
