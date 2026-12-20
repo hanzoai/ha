@@ -166,8 +166,9 @@ func (m *LeaseStateMachine) applyOneLocked(payload []byte) Result {
 	}
 }
 
-// Snapshot returns a deterministic canonical JSON snapshot of all leases.
-func (m *LeaseStateMachine) Snapshot() ([]byte, [32]byte) {
+// Capture copies all leases and returns an encoder that renders them as
+// deterministic canonical JSON outside any lock.
+func (m *LeaseStateMachine) Capture() (func() []byte, [32]byte) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	snap := leaseSnapshot{
@@ -177,8 +178,10 @@ func (m *LeaseStateMachine) Snapshot() ([]byte, [32]byte) {
 	for k, v := range m.records {
 		snap.Records[k] = v
 	}
-	raw, _ := json.Marshal(snap)
-	return raw, m.stateHash
+	return func() []byte {
+		raw, _ := json.Marshal(snap)
+		return raw
+	}, m.stateHash
 }
 
 // Restore deterministically replaces all leases from data and recomputes StateHash.

@@ -611,7 +611,14 @@ func TestQuasarKeeperThreeNodeFailoverAndQuorumFailClosed(t *testing.T) {
 	if err == nil {
 		t.Fatal("isolated 1/3 node committed write; MUST fail closed on quorum loss")
 	}
-	if got := sendFourLetterWord(t, servers[newLeader].Addr(), "isro"); got != "ro" {
+	// The leader's quorum lease lapses one election timeout after its last quorum ack.
+	var got string
+	for end := time.Now().Add(3 * time.Second); time.Now().Before(end); time.Sleep(50 * time.Millisecond) {
+		if got = sendFourLetterWord(t, servers[newLeader].Addr(), "isro"); got == "ro" {
+			break
+		}
+	}
+	if got != "ro" {
 		t.Fatalf("isolated 1/3 node isro = %q, want ro", got)
 	}
 }

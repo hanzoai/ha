@@ -100,11 +100,17 @@ func (m *benchKVSM) applyLocked(payload []byte) {
 	xor32(&m.stateHash, hashPair(k, v))
 }
 
-func (m *benchKVSM) Snapshot() ([]byte, [32]byte) {
+func (m *benchKVSM) Capture() (func() []byte, [32]byte) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	raw, _ := json.Marshal(m.kv)
-	return raw, m.stateHash
+	cp := make(map[string][]byte, len(m.kv))
+	for k, v := range m.kv {
+		cp[k] = v
+	}
+	return func() []byte {
+		raw, _ := json.Marshal(cp)
+		return raw
+	}, m.stateHash
 }
 
 func (m *benchKVSM) Restore(data []byte) ([32]byte, error) {

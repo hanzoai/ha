@@ -278,8 +278,8 @@ func (e *Quasar) handleZAPClientApplyBatch(_ context.Context, from string, msg *
 			e.mu.RLock()
 			out.Epoch = e.epoch
 			out.Height = e.height
-			if wantCert && len(e.logEntries) > 0 {
-				c := e.logEntries[len(e.logEntries)-1].Cert
+			if last, ok := e.log.last(); wantCert && ok {
+				c := last.Cert
 				out.Cert = &c
 			}
 			e.mu.RUnlock()

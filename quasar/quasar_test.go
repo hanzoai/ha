@@ -94,16 +94,22 @@ func (m *kvSM) applyLocked(payload []byte) {
 	xorHash32(&m.stateHash, hashKV(k, v))
 }
 
-func (m *kvSM) Snapshot() ([]byte, [32]byte) {
+func (m *kvSM) Capture() (func() []byte, [32]byte) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	buf := make([]byte, 0, len(m.kv)*32)
-	buf = binary.BigEndian.AppendUint32(buf, uint32(len(m.kv)))
+	cp := make(map[string][]byte, len(m.kv))
 	for k, v := range m.kv {
-		buf = appendString(buf, k)
-		buf = appendBytes(buf, v)
+		cp[k] = v
 	}
-	return buf, m.stateHash
+	return func() []byte {
+		buf := make([]byte, 0, len(cp)*32)
+		buf = binary.BigEndian.AppendUint32(buf, uint32(len(cp)))
+		for k, v := range cp {
+			buf = appendString(buf, k)
+			buf = appendBytes(buf, v)
+		}
+		return buf
+	}, m.stateHash
 }
 
 func (m *kvSM) Restore(data []byte) ([32]byte, error) {

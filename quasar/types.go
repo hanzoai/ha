@@ -289,15 +289,18 @@ type CommittedEntry struct {
 // protocol frontend (ZooKeeper tree, Raft FSM adaptor, Lease/Fence store, etc.)
 // running atop the single unified Quasar core.
 //
-// All invocations of Apply, Snapshot, and Restore are serialized by Quasar
+// All invocations of Apply, Capture, and Restore are serialized by Quasar
 // under applyMu so state machines never observe concurrent or out-of-order writes.
 type StateMachine interface {
 	// Apply deterministically executes entry and returns its Result and post-apply
 	// O(1) incremental 32-byte StateHash.
 	Apply(entry Entry) (Result, [32]byte)
-	// Snapshot returns a deterministic portable byte encoding of the entire state
-	// machine and its matching StateHash.
-	Snapshot() ([]byte, [32]byte)
+	// Capture takes a point-in-time copy of the state machine and returns its
+	// StateHash with an encode function that serializes that copy. Capture runs
+	// under applyMu, so it must only copy (no sorting, no serialization);
+	// encode runs with no lock held and returns a deterministic portable byte
+	// encoding accepted by Restore.
+	Capture() (encode func() []byte, stateHash [32]byte)
 	// Restore deterministically replaces the entire state machine from data and
 	// returns the resulting StateHash.
 	Restore(data []byte) ([32]byte, error)
@@ -437,15 +440,22 @@ type Config struct {
 
 // StatusSnapshot reports live Quasar health and cryptographic posture.
 type StatusSnapshot struct {
-	NodeID        string
-	LeaderID      string
-	IsLeader      bool
-	Epoch         uint64
-	Height        uint64
-	StateHash     string
-	Validators    int
-	Threshold     int
+	NodeID     string
+	LeaderID   string
+	IsLeader   bool
+	Epoch      uint64
+	Height     uint64
+	StateHash  string
+	Validators int
+	Threshold  int
+	// QuorumHealthy is true while this node holds evidence of a live leader
+	// within one election timeout: a quorum of acks for the leader, a message
+	// from the leader for a follower.
 	QuorumHealthy bool
+	// Lag is how many committed entries this follower trails the leader by.
+	Lag uint64
+	// Ready is QuorumHealthy with a known leader and Lag within the readiness bound.
+	Ready         bool
 	PurePQ        bool
 	Crypto        string
 	Domain        quasarha.Domain

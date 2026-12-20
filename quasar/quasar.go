@@ -16,6 +16,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"runtime"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -40,6 +41,7 @@ const (
 	ZAPOpHeartbeat    uint16 = 0x35 // proposer -> validator: liveness + height + StateHash
 	ZAPOpForwardReply uint16 = 0x37 // proposer -> follower: correlated reply for ZAPOpForward
 	ZAPOpReadIndex    uint16 = 0x38 // follower -> proposer: linearizable ReadIndex barrier
+	ZAPOpPreVote      uint16 = 0x3E // candidate -> validator: non-binding election probe, changes no state
 )
 
 const (
@@ -47,11 +49,36 @@ const (
 	defaultRPCTimeout       = 5 * time.Second
 	defaultSnapshotInterval = 25000
 	defaultMaxBatchSize     = 64
-	maxRetainedLogEntries   = 5000
 	syncSnapChunkBytes      = 512 * 1024 // 512 KiB binary snapshot pages per ZAP RPC
 	syncMaxEntriesPerRPC    = 500
+	syncMaxBytesPerRPC      = 8 << 20
 	maxCachedSnapshots      = 2
+	// finalizeQueueDepth bounds Finalized entries waiting for the applier; a
+	// follower further behind than this catches up through sync instead.
+	finalizeQueueDepth = 1024
+	// finalizeWaitDivisor sets the longest a handler waits for the applier, as a
+	// fraction of the heartbeat interval.
+	finalizeWaitDivisor = 4
+	// readyLagBound is the largest number of entries a follower may trail the
+	// leader by and still report Ready.
+	readyLagBound = 256
+	// peerInflightMax bounds the calls outstanding to one peer per traffic
+	// class. A peer that stops reading holds its connection's write lock and
+	// every further call queues behind it without honouring its context; the
+	// bound turns that queue into an immediate error, so a stalled peer costs
+	// the sender a fixed number of goroutines.
+	peerInflightMax = 32
 )
+
+var errPeerBusy = errors.New("quasar: peer has too many calls in flight")
+
+// peerSlots holds the in-flight budgets for one peer: data for log replication
+// (Propose, Finalized), control for everything else, so a replication backlog
+// never starves heartbeats and votes.
+type peerSlots struct {
+	data    chan struct{}
+	control chan struct{}
+}
 
 type parsedValidator struct {
 	nodeID   string
@@ -214,25 +241,35 @@ type Quasar struct {
 	nextFwdID   uint64
 	pendingFwds map[uint64]chan forwardResp
 
-	mu               sync.RWMutex
-	epoch            uint64
-	height           uint64
-	lastHash         [32]byte
-	lastStateHash    [32]byte
-	leaderID         string
+	mu            sync.RWMutex
+	epoch         uint64
+	height        uint64
+	lastHash      [32]byte
+	lastStateHash [32]byte
+	leaderID      string
+	// lastLeaderPing is the latest evidence that a leader is alive: a message
+	// from the leader on a follower, the send time of the latest heartbeat
+	// round acknowledged by a quorum on the leader.
 	lastLeaderPing   time.Time
 	lastLeaderHeight uint64
+	nextElection     time.Time // earliest time this node may start another election
 	heightWaitCh     chan struct{}
-	logBaseHeight    uint64
-	logEntries       []CommittedEntry
+	log              retainedLog
 	walSinceCompact  uint64
 	compactInFlight  atomic.Bool
 	syncInFlight     atomic.Bool
 	cachedSnapMu     sync.Mutex
 	cachedSnaps      map[uint64]*cachedSnapEntry
 	latestSnapHeight uint64
-	quorumHealthy    atomic.Bool
 	closed           atomic.Bool
+
+	// slots is built once in New and read-only afterwards.
+	slots map[string]*peerSlots
+
+	// finCh carries Finalized entries to the applier goroutine, which verifies
+	// and applies them in order; finTail is the height of the last entry queued.
+	finCh   chan CommittedEntry
+	finTail atomic.Uint64
 
 	onApply func(CommittedEntry)
 
@@ -318,11 +355,10 @@ func New(cfg Config) (*Quasar, error) {
 	}
 
 	var (
-		height        uint64
-		epoch         uint64
-		lastHash      [32]byte
-		logBaseHeight uint64
-		replayed      []CommittedEntry
+		height   uint64
+		epoch    uint64
+		lastHash [32]byte
+		replayed retainedLog
 	)
 	batchSM, _ := cfg.StateMachine.(BatchStateMachine)
 	readSM, _ := cfg.StateMachine.(ReadableStateMachine)
@@ -340,8 +376,9 @@ func New(cfg Config) (*Quasar, error) {
 			height = snap.LastHeight
 			epoch = snap.LastEpoch
 			lastHash = snap.LastHash
-			logBaseHeight = snap.LastHeight
+			replayed.reset(snap.LastHeight)
 		}
+		now := time.Now()
 		for _, ent := range entries {
 			if ent.Height <= height {
 				continue
@@ -352,12 +389,7 @@ func New(cfg Config) (*Quasar, error) {
 				epoch = ent.Epoch
 			}
 			lastHash = ent.Cert.ValueHash
-			replayed = append(replayed, ent)
-		}
-		if len(replayed) > maxRetainedLogEntries {
-			drop := len(replayed) - maxRetainedLogEntries
-			logBaseHeight = replayed[drop-1].Height
-			replayed = append([]CommittedEntry(nil), replayed[drop:]...)
+			replayed.push(ent, now)
 		}
 	}
 
@@ -396,12 +428,22 @@ func New(cfg Config) (*Quasar, error) {
 		lastHash:      lastHash,
 		lastStateHash: cfg.StateMachine.StateHash(),
 		heightWaitCh:  make(chan struct{}),
-		logBaseHeight: logBaseHeight,
-		logEntries:    replayed,
+		log:           replayed,
+		finCh:         make(chan CommittedEntry, finalizeQueueDepth),
+		slots:         make(map[string]*peerSlots, len(order)),
 		cachedSnaps:   make(map[uint64]*cachedSnapEntry),
 		pendingFwds:   make(map[uint64]chan forwardResp),
 		ctx:           ctx,
 		cancel:        cancel,
+	}
+
+	for _, id := range order {
+		if id != cfg.NodeID {
+			e.slots[id] = &peerSlots{
+				data:    make(chan struct{}, peerInflightMax),
+				control: make(chan struct{}, peerInflightMax),
+			}
+		}
 	}
 
 	if len(order) > 1 || cfg.ZAPAddr != "" {
@@ -436,13 +478,13 @@ func (e *Quasar) Start() error {
 		e.leaderID = e.cfg.NodeID
 		e.lastLeaderPing = time.Now()
 		e.mu.Unlock()
-		e.quorumHealthy.Store(true)
 	} else {
 		e.mu.Lock()
 		e.lastLeaderPing = time.Now()
 		e.mu.Unlock()
-		e.wg.Add(1)
+		e.wg.Add(2)
 		go e.consensusLoop()
+		go e.finalizeLoop()
 	}
 
 	if e.maxBatchSize > 1 {
@@ -457,7 +499,6 @@ func (e *Quasar) Stop() {
 	if !e.closed.CompareAndSwap(false, true) {
 		return
 	}
-	e.quorumHealthy.Store(false)
 	e.cancel()
 	if e.zapNode != nil {
 		e.zapNode.Stop()
@@ -497,10 +538,7 @@ func (e *Quasar) StateMachine() StateMachine { return e.sm }
 func (e *Quasar) LastCommittedEntry() (CommittedEntry, bool) {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
-	if len(e.logEntries) == 0 {
-		return CommittedEntry{}, false
-	}
-	return e.logEntries[len(e.logEntries)-1], true
+	return e.log.last()
 }
 
 // RefreshStateHash atomically syncs the published StateHash from the underlying
@@ -521,6 +559,8 @@ func (e *Quasar) Status() StatusSnapshot {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 	sh := e.lastStateHash
+	healthy := e.healthyLocked()
+	lag := e.lagLocked()
 	return StatusSnapshot{
 		NodeID:        e.cfg.NodeID,
 		LeaderID:      e.leaderID,
@@ -530,11 +570,82 @@ func (e *Quasar) Status() StatusSnapshot {
 		StateHash:     hex.EncodeToString(sh[:]),
 		Validators:    len(e.valOrder),
 		Threshold:     e.threshold,
-		QuorumHealthy: e.quorumHealthy.Load(),
+		QuorumHealthy: healthy,
+		Lag:           lag,
+		Ready:         healthy && lag <= readyLagBound,
 		PurePQ:        e.cfg.PurePQ,
 		Crypto:        "Quasar(BLS-12-381+ML-DSA-65)/ZAP-MLKEM1024",
 		Domain:        e.domain,
 		AnchorChainID: e.anchorChainID,
+	}
+}
+
+// healthyLocked reports whether this node holds evidence of a live leader
+// within one election timeout. The window is time-based, so a single failed
+// RPC never flips it. e.mu must be held.
+func (e *Quasar) healthyLocked() bool {
+	if e.closed.Load() {
+		return false
+	}
+	if len(e.valOrder) == 1 {
+		return true
+	}
+	return e.leaderID != "" && time.Since(e.lastLeaderPing) <= e.cfg.ElectionTimeout
+}
+
+// lagLocked is how many entries this follower trails the leader by, zero on
+// the leader. e.mu must be held.
+func (e *Quasar) lagLocked() uint64 {
+	if e.leaderID == e.cfg.NodeID || e.lastLeaderHeight <= e.height {
+		return 0
+	}
+	return e.lastLeaderHeight - e.height
+}
+
+// leaderLiveLocked reports whether a leader, possibly this node, has been
+// heard from within one election timeout. Voters refuse to depose it. e.mu
+// must be held.
+func (e *Quasar) leaderLiveLocked() bool {
+	return e.leaderID != "" && time.Since(e.lastLeaderPing) < e.cfg.ElectionTimeout
+}
+
+// acceptedHeightLocked is the highest height this node has applied or queued
+// for apply. Votes compare candidate logs against it. e.mu must be held.
+func (e *Quasar) acceptedHeightLocked() uint64 {
+	if tail := e.finTail.Load(); tail > e.height {
+		return tail
+	}
+	return e.height
+}
+
+// noteQuorum records quorum evidence observed for a round that started at at.
+func (e *Quasar) noteQuorum(at time.Time) {
+	e.mu.Lock()
+	if at.After(e.lastLeaderPing) {
+		e.lastLeaderPing = at
+	}
+	e.mu.Unlock()
+}
+
+// waitApplied blocks until height h is applied or d elapses and returns the
+// applied height.
+func (e *Quasar) waitApplied(h uint64, d time.Duration) uint64 {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	for {
+		e.mu.RLock()
+		cur, ch := e.height, e.heightWaitCh
+		e.mu.RUnlock()
+		if cur >= h {
+			return cur
+		}
+		select {
+		case <-ch:
+		case <-timer.C:
+			return cur
+		case <-e.ctx.Done():
+			return cur
+		}
 	}
 }
 
@@ -545,8 +656,9 @@ func (e *Quasar) WaitForLeader(ctx context.Context) (string, error) {
 	for {
 		e.mu.RLock()
 		lid := e.leaderID
+		healthy := e.healthyLocked()
 		e.mu.RUnlock()
-		if lid != "" && e.quorumHealthy.Load() {
+		if lid != "" && healthy {
 			return lid, nil
 		}
 		select {
@@ -647,9 +759,8 @@ func (e *Quasar) SubmitBatch(ctx context.Context, payloads [][]byte) ([]Result, 
 				e.leaderID = newLeader
 				e.mu.Unlock()
 			}
-		} else {
-			_ = e.tryElect(ctx)
 		}
+		// With no known leader the consensus loop runs the election; wait for it.
 
 		if time.Now().After(deadline) || ctx.Err() != nil {
 			if ctx.Err() != nil {
@@ -738,7 +849,8 @@ func (e *Quasar) proposeAsLeader(ctx context.Context, payloads [][]byte) ([]Resu
 	prevHash := e.lastHash
 	e.mu.RUnlock()
 
-	tsMs := time.Now().UnixMilli()
+	roundStart := time.Now()
+	tsMs := roundStart.UnixMilli()
 	var (
 		single []byte
 		batch  [][]byte
@@ -851,10 +963,9 @@ func (e *Quasar) proposeAsLeader(ctx context.Context, payloads [][]byte) ([]Resu
 	}
 
 	if len(mlSigs) < e.threshold {
-		e.quorumHealthy.Store(false)
 		return nil, CommittedEntry{}, fmt.Errorf("%w: collected %d/%d Quasar PQ votes", ErrQuorumLost, len(mlSigs), e.threshold)
 	}
-	e.quorumHealthy.Store(true)
+	e.noteQuorum(roundStart)
 
 	aggBLS, err := bls.AggregateSignatures(blsSigs)
 	if err != nil {
@@ -923,12 +1034,20 @@ func (e *Quasar) proposeAsLeader(ctx context.Context, payloads [][]byte) ([]Resu
 		}
 		if needAcks > 0 && len(otherPeers) > 0 {
 			got := 0
+			wait := time.NewTimer(e.cfg.HeartbeatInterval * 2)
+			defer wait.Stop()
+		acks:
 			for range otherPeers {
-				if <-ackCh {
-					got++
-					if got >= needAcks {
-						break
+				select {
+				case ok := <-ackCh:
+					if ok {
+						got++
+						if got >= needAcks {
+							break acks
+						}
 					}
+				case <-wait.C:
+					break acks
 				}
 			}
 		}
@@ -1016,13 +1135,8 @@ func (e *Quasar) applyCommitted(entry CommittedEntry, isLeader bool) ([]Result, 
 	e.height = entry.Height
 	e.lastHash = entry.Cert.ValueHash
 	e.lastStateHash = postHash
-	e.logEntries = append(e.logEntries, entry)
+	e.log.push(entry, time.Now())
 	e.walSinceCompact++
-	if len(e.logEntries) > maxRetainedLogEntries {
-		drop := len(e.logEntries) - maxRetainedLogEntries
-		e.logBaseHeight = e.logEntries[drop-1].Height
-		e.logEntries = append([]CommittedEntry(nil), e.logEntries[drop:]...)
-	}
 	if entry.Epoch > e.epoch {
 		e.epoch = entry.Epoch
 	}
@@ -1037,13 +1151,13 @@ func (e *Quasar) applyCommitted(entry CommittedEntry, isLeader bool) ([]Result, 
 	e.mu.Unlock()
 
 	if shouldCompact && e.compactInFlight.CompareAndSwap(false, true) {
-		snapBytes, snapHash := e.sm.Snapshot()
+		// Only the copy runs under applyMu; encoding and writing happen after it.
+		encode, snapHash := e.sm.Capture()
 		meta := SnapshotMeta{
 			LastHeight: curHeight,
 			LastEpoch:  curEpoch,
 			LastHash:   curLastHash,
 			StateHash:  snapHash,
-			Data:       snapBytes,
 		}
 		sealedSeq, rerr := e.wal.rotate()
 		if rerr != nil {
@@ -1053,6 +1167,7 @@ func (e *Quasar) applyCommitted(entry CommittedEntry, isLeader bool) ([]Result, 
 			go func(s SnapshotMeta, seq uint64) {
 				defer e.wg.Done()
 				defer e.compactInFlight.Store(false)
+				s.Data = encode()
 				_ = e.wal.saveSnapshot(s, seq)
 			}(meta, sealedSeq)
 		}
@@ -1089,7 +1204,7 @@ func (e *Quasar) ForceCompact() error {
 	curEp := e.epoch
 	curHash := e.lastHash
 	e.mu.RUnlock()
-	snapBytes, snapHash := e.sm.Snapshot()
+	encode, snapHash := e.sm.Capture()
 	sealedSeq, err := e.wal.rotate()
 	e.applyMu.Unlock()
 	if err != nil {
@@ -1100,7 +1215,7 @@ func (e *Quasar) ForceCompact() error {
 		LastEpoch:  curEp,
 		LastHash:   curHash,
 		StateHash:  snapHash,
-		Data:       snapBytes,
+		Data:       encode(),
 	}, sealedSeq)
 }
 
@@ -1301,6 +1416,7 @@ func (e *Quasar) registerZAPHandlers() {
 	e.zapNode.Handle(ZAPOpForward, e.handleZAPForward)
 	e.zapNode.Handle(ZAPOpForwardReply, e.handleZAPForwardReply)
 	e.zapNode.Handle(ZAPOpViewChange, e.handleZAPViewChange)
+	e.zapNode.Handle(ZAPOpPreVote, e.handleZAPPreVote)
 	e.zapNode.Handle(ZAPOpHeartbeat, e.handleZAPHeartbeat)
 	e.zapNode.Handle(ZAPOpReadIndex, e.handleZAPReadIndex)
 	e.zapNode.Handle(ZAPOpClientApplyBatch, e.handleZAPClientApplyBatch)
@@ -1336,8 +1452,17 @@ func (e *Quasar) handleZAPPropose(_ context.Context, _ string, msg *zap.Message)
 	}
 	e.lastLeaderPing = time.Now()
 	localH := e.height
-	localHash := e.lastHash
 	e.mu.Unlock()
+
+	// A single predecessor already queued for apply lands almost at once; wait
+	// for it instead of refusing the vote.
+	if req.Height == localH+2 && e.finTail.Load()+1 >= req.Height {
+		e.waitApplied(req.Height-1, e.cfg.HeartbeatInterval/finalizeWaitDivisor)
+	}
+	e.mu.RLock()
+	localH = e.height
+	localHash := e.lastHash
+	e.mu.RUnlock()
 
 	if req.Height > localH+1 {
 		go func(pid string) { _ = e.SyncFromPeer(e.ctx, pid) }(req.ProposerID)
@@ -1376,6 +1501,13 @@ func (e *Quasar) handleZAPPropose(_ context.Context, _ string, msg *zap.Message)
 	}))
 }
 
+// handleZAPFinalized decodes the entry and compares its height with the local
+// log before any signature work. Only the next contiguous entry is queued for
+// the applier, which verifies and applies it off the connection's dispatch
+// loop. When the applier is idle the handler waits briefly for the apply and
+// acknowledges it; when it is busy, or the apply is slow, the handler answers at
+// once, so a slow apply never delays the heartbeats and votes that share the
+// connection.
 func (e *Quasar) handleZAPFinalized(_ context.Context, from string, msg *zap.Message) (*zap.Message, error) {
 	raw, err := decodeZAPRaw(msg)
 	if err != nil {
@@ -1386,27 +1518,80 @@ func (e *Quasar) handleZAPFinalized(_ context.Context, from string, msg *zap.Mes
 	if err != nil {
 		return encodeZAPRaw(ZAPOpFinalized, encodeFinalizedAck(&finalizedAck{OK: false, Err: err.Error()}))
 	}
-	if err := e.VerifyCert(entry); err != nil {
-		return encodeZAPRaw(ZAPOpFinalized, encodeFinalizedAck(&finalizedAck{OK: false, Err: err.Error()}))
-	}
 
 	e.mu.Lock()
-	e.lastLeaderPing = time.Now()
 	curH := e.height
-	e.mu.Unlock()
-
-	if entry.Height <= curH {
-		return encodeZAPRaw(ZAPOpFinalized, encodeFinalizedAck(&finalizedAck{OK: true, Height: curH}))
+	if from == e.leaderID && entry.Height > e.lastLeaderHeight {
+		e.lastLeaderHeight = entry.Height
 	}
-	if entry.Height > curH+1 {
+	e.mu.Unlock()
+	tail := e.finTail.Load()
+	idle := tail <= curH
+
+	switch {
+	case entry.Height <= curH:
+		return encodeZAPRaw(ZAPOpFinalized, encodeFinalizedAck(&finalizedAck{OK: true, Height: curH}))
+	case entry.Height > max(curH, tail)+1:
 		go func(pid string) { _ = e.SyncFromPeer(e.ctx, pid) }(from)
 		return encodeZAPRaw(ZAPOpFinalized, encodeFinalizedAck(&finalizedAck{OK: false, Height: curH, Err: "catching up"}))
+	case entry.Height > tail:
+		select {
+		case e.finCh <- entry:
+			e.finTail.Store(entry.Height)
+		default:
+			go func(pid string) { _ = e.SyncFromPeer(e.ctx, pid) }(from)
+			return encodeZAPRaw(ZAPOpFinalized, encodeFinalizedAck(&finalizedAck{OK: false, Height: curH, Err: "catching up"}))
+		}
 	}
 
-	if _, _, _, err := e.applyCommitted(entry, false); err != nil {
-		return encodeZAPRaw(ZAPOpFinalized, encodeFinalizedAck(&finalizedAck{OK: false, Err: err.Error()}))
+	h := curH
+	if idle {
+		h = e.waitApplied(entry.Height, e.cfg.HeartbeatInterval/finalizeWaitDivisor)
+	}
+	if h < entry.Height {
+		return encodeZAPRaw(ZAPOpFinalized, encodeFinalizedAck(&finalizedAck{OK: false, Height: h, Err: "applying"}))
 	}
 	return encodeZAPRaw(ZAPOpFinalized, encodeFinalizedAck(&finalizedAck{OK: true, Height: entry.Height}))
+}
+
+// finalizeLoop verifies and applies queued Finalized entries in order. A bad
+// certificate or a gap empties the queue and resynchronizes from the leader.
+func (e *Quasar) finalizeLoop() {
+	defer e.wg.Done()
+	for {
+		select {
+		case <-e.ctx.Done():
+			return
+		case ent := <-e.finCh:
+			e.mu.RLock()
+			curH := e.height
+			e.mu.RUnlock()
+			if ent.Height <= curH {
+				continue
+			}
+			err := e.VerifyCert(ent)
+			if err == nil {
+				_, _, _, err = e.applyCommitted(ent, false)
+			}
+			if err != nil {
+				e.logger.Warn("quasar finalized entry rejected; resyncing from leader",
+					"node_id", e.cfg.NodeID, "height", ent.Height, "err", err)
+				e.resetFinalizeQueue()
+			}
+		}
+	}
+}
+
+// resetFinalizeQueue drops queued entries and resynchronizes from the leader.
+func (e *Quasar) resetFinalizeQueue() {
+	for len(e.finCh) > 0 {
+		<-e.finCh
+	}
+	e.mu.RLock()
+	e.finTail.Store(e.height)
+	lid := e.leaderID
+	e.mu.RUnlock()
+	go func() { _ = e.SyncFromPeer(e.ctx, lid) }()
 }
 
 func (e *Quasar) handleZAPSyncReq(_ context.Context, _ string, msg *zap.Message) (*zap.Message, error) {
@@ -1421,23 +1606,11 @@ func (e *Quasar) handleZAPSyncReq(_ context.Context, _ string, msg *zap.Message)
 
 	if req.SnapOffset == 0 && !req.ForceSnapshot {
 		e.mu.RLock()
-		baseH := e.logBaseHeight
-		if req.FromHeight >= baseH {
-			var out []CommittedEntry
-			hasMore := false
-			for _, ent := range e.logEntries {
-				if ent.Height > req.FromHeight {
-					if len(out) >= syncMaxEntriesPerRPC {
-						hasMore = true
-						break
-					}
-					out = append(out, ent)
-				}
-			}
-			e.mu.RUnlock()
+		out, hasMore, ok := e.log.after(req.FromHeight)
+		e.mu.RUnlock()
+		if ok {
 			return encodeZAPRaw(ZAPOpSyncReq, encodeSyncResp(&syncResp{Entries: out, HasMore: hasMore}))
 		}
-		e.mu.RUnlock()
 	}
 
 	// Immutable height-pinned chunked snapshot sync captured atomically under applyMu.
@@ -1464,7 +1637,7 @@ func (e *Quasar) handleZAPSyncReq(_ context.Context, _ string, msg *zap.Message)
 		curEp := e.epoch
 		curHash := e.lastHash
 		e.mu.RUnlock()
-		snapBytes, snapSH := e.sm.Snapshot()
+		encode, snapSH := e.sm.Capture()
 		e.applyMu.Unlock()
 
 		captured := SnapshotMeta{
@@ -1472,7 +1645,7 @@ func (e *Quasar) handleZAPSyncReq(_ context.Context, _ string, msg *zap.Message)
 			LastEpoch:  curEp,
 			LastHash:   curHash,
 			StateHash:  snapSH,
-			Data:       snapBytes,
+			Data:       encode(),
 		}
 		meta = &captured
 		now := time.Now()
@@ -1606,9 +1779,11 @@ func (e *Quasar) handleZAPViewChange(_ context.Context, _ string, msg *zap.Messa
 	if err != nil {
 		return encodeZAPRaw(ZAPOpViewChange, encodeViewChangeResp(&viewChangeResp{Granted: false, NodeID: e.cfg.NodeID}))
 	}
+	// A voter refuses a candidate whose log is behind its own, and refuses to
+	// depose a leader it has heard from within one election timeout.
 	e.mu.Lock()
-	if req.Epoch <= e.epoch || req.Height < e.height {
-		curEp, curH := e.epoch, e.height
+	if curH := e.acceptedHeightLocked(); req.Epoch <= e.epoch || req.Height < curH || e.leaderLiveLocked() {
+		curEp := e.epoch
 		e.mu.Unlock()
 		return encodeZAPRaw(ZAPOpViewChange, encodeViewChangeResp(&viewChangeResp{
 			Granted: false,
@@ -1620,7 +1795,7 @@ func (e *Quasar) handleZAPViewChange(_ context.Context, _ string, msg *zap.Messa
 	e.epoch = req.Epoch
 	e.leaderID = req.CandidateID
 	e.lastLeaderPing = time.Now()
-	curH := e.height
+	curH := e.acceptedHeightLocked()
 	e.mu.Unlock()
 
 	digest := e.viewChangeDigest(req.Epoch, req.CandidateID)
@@ -1638,6 +1813,32 @@ func (e *Quasar) handleZAPViewChange(_ context.Context, _ string, msg *zap.Messa
 	}))
 }
 
+// handleZAPPreVote answers a candidate's election probe. It grants when the
+// candidate's next epoch is ahead, its log is not behind, and no live leader is
+// known, and it never changes local state: an isolated or lagging candidate
+// cannot raise anyone's epoch or disturb a healthy leader.
+func (e *Quasar) handleZAPPreVote(_ context.Context, _ string, msg *zap.Message) (*zap.Message, error) {
+	deny := encodeViewChangeResp(&viewChangeResp{NodeID: e.cfg.NodeID})
+	raw, err := decodeZAPRaw(msg)
+	if err != nil {
+		return encodeZAPRaw(ZAPOpPreVote, deny)
+	}
+	req, err := decodeViewChangeReq(raw)
+	if err != nil {
+		return encodeZAPRaw(ZAPOpPreVote, deny)
+	}
+	e.mu.RLock()
+	h := e.acceptedHeightLocked()
+	resp := viewChangeResp{
+		Granted: req.Epoch > e.epoch && req.Height >= h && !e.leaderLiveLocked(),
+		NodeID:  e.cfg.NodeID,
+		Epoch:   e.epoch,
+		Height:  h,
+	}
+	e.mu.RUnlock()
+	return encodeZAPRaw(ZAPOpPreVote, encodeViewChangeResp(&resp))
+}
+
 func (e *Quasar) handleZAPHeartbeat(_ context.Context, _ string, msg *zap.Message) (*zap.Message, error) {
 	raw, err := decodeZAPRaw(msg)
 	if err != nil {
@@ -1648,7 +1849,7 @@ func (e *Quasar) handleZAPHeartbeat(_ context.Context, _ string, msg *zap.Messag
 		return encodeZAPRaw(ZAPOpHeartbeat, encodeHeartbeatResp(&heartbeatResp{OK: false}))
 	}
 	e.mu.Lock()
-	if req.Epoch < e.epoch && req.Height <= e.height {
+	if req.Epoch < e.epoch {
 		curEp, curH := e.epoch, e.height
 		e.mu.Unlock()
 		return encodeZAPRaw(ZAPOpHeartbeat, encodeHeartbeatResp(&heartbeatResp{OK: false, Epoch: curEp, Height: curH}))
@@ -1664,10 +1865,10 @@ func (e *Quasar) handleZAPHeartbeat(_ context.Context, _ string, msg *zap.Messag
 	curH := e.height
 	curEp := e.epoch
 	localSH := e.lastStateHash
+	queued := e.finTail.Load()
 	e.mu.Unlock()
-	e.quorumHealthy.Store(true)
 
-	if req.Height > curH {
+	if req.Height > max(curH, queued) {
 		go func(pid string) { _ = e.SyncFromPeer(e.ctx, pid) }(req.LeaderID)
 	} else if req.Height == curH && req.StateHash != ([32]byte{}) && req.StateHash != localSH {
 		e.logger.Error("quasar node heartbeat state hash mismatch; triggering fail-closed snapshot resync",
@@ -1721,7 +1922,7 @@ func (e *Quasar) EnsureLinearizableRead(ctx context.Context) error {
 	e.mu.RLock()
 	lid := e.leaderID
 	if lid == e.cfg.NodeID {
-		healthy := e.quorumHealthy.Load()
+		healthy := e.healthyLocked()
 		e.mu.RUnlock()
 		if !healthy {
 			return ErrQuorumLost
@@ -1755,7 +1956,10 @@ func (e *Quasar) EnsureLinearizableRead(ctx context.Context) error {
 				e.mu.Unlock()
 				lid = ri.LeaderID
 				if lid == e.cfg.NodeID {
-					if !e.quorumHealthy.Load() {
+					e.mu.RLock()
+					healthy := e.healthyLocked()
+					e.mu.RUnlock()
+					if !healthy {
 						return ErrQuorumLost
 					}
 					return nil
@@ -1846,11 +2050,12 @@ func (e *Quasar) consensusLoop() {
 			e.mu.RLock()
 			isLeader := e.leaderID == e.cfg.NodeID
 			lastPing := e.lastLeaderPing
+			nextElection := e.nextElection
 			e.mu.RUnlock()
 
 			if isLeader {
 				e.sendHeartbeats()
-			} else if !e.syncInFlight.Load() && time.Since(lastPing) > e.cfg.ElectionTimeout+time.Duration(rank)*120*time.Millisecond {
+			} else if !e.syncInFlight.Load() && time.Since(lastPing) > e.cfg.ElectionTimeout+time.Duration(rank)*120*time.Millisecond && !time.Now().Before(nextElection) {
 				_ = e.tryElect(e.ctx)
 			}
 		}
@@ -1873,131 +2078,184 @@ func (e *Quasar) sendHeartbeats() {
 
 	reqBytes := encodeHeartbeatReq(&req)
 
-	var (
-		wg      sync.WaitGroup
-		acks    atomic.Int32
-		stepped atomic.Bool
-	)
-	acks.Store(1)
+	// A peer that stops reading can block a send past its context, so the round
+	// waits for replies only until its deadline and never on a stalled peer.
+	type reply struct {
+		resp heartbeatResp
+		ok   bool
+	}
+	roundStart := time.Now()
+	replies := make(chan reply, len(e.valOrder))
+	peers := 0
 	for _, pid := range e.valOrder {
 		if pid == e.cfg.NodeID {
 			continue
 		}
-		wg.Add(1)
+		peers++
 		go func(peerID string) {
-			defer wg.Done()
 			rctx, cancel := context.WithTimeout(e.ctx, e.cfg.HeartbeatInterval*2)
 			defer cancel()
 			rawResp, err := e.callPeerBin(rctx, peerID, ZAPOpHeartbeat, reqBytes)
 			if err != nil {
+				replies <- reply{}
 				return
 			}
 			resp, err := decodeHeartbeatResp(rawResp)
-			if err != nil {
-				return
-			}
-			if resp.Epoch > req.Epoch {
+			replies <- reply{resp: resp, ok: err == nil}
+		}(pid)
+	}
+
+	acks := 1
+	stepped := false
+	deadline := time.NewTimer(e.cfg.HeartbeatInterval * 2)
+	defer deadline.Stop()
+collect:
+	for i := 0; i < peers; i++ {
+		select {
+		case r := <-replies:
+			switch {
+			case !r.ok:
+			case r.resp.Epoch > req.Epoch:
 				e.mu.Lock()
-				if resp.Epoch > e.epoch {
-					e.epoch = resp.Epoch
+				if r.resp.Epoch > e.epoch {
+					e.epoch = r.resp.Epoch
 					e.leaderID = ""
 				}
 				e.mu.Unlock()
-				stepped.Store(true)
-				return
+				stepped = true
+			case r.resp.OK:
+				acks++
 			}
-			if resp.OK {
-				acks.Add(1)
-			}
-		}(pid)
+		case <-deadline.C:
+			break collect
+		case <-e.ctx.Done():
+			return
+		}
 	}
-	wg.Wait()
 
-	if stepped.Load() {
-		e.quorumHealthy.Store(false)
+	if stepped {
 		return
 	}
-	if int(acks.Load()) >= e.threshold {
-		e.mu.Lock()
-		e.lastLeaderPing = time.Now()
-		e.mu.Unlock()
-		e.quorumHealthy.Store(true)
-	} else {
-		e.quorumHealthy.Store(false)
+	if acks >= e.threshold {
+		e.noteQuorum(roundStart)
+		return
 	}
+	// Check-quorum: a leader steps down only after a full election timeout
+	// without a quorum of acknowledgements, never on a single missed round.
+	e.mu.Lock()
+	if e.leaderID == e.cfg.NodeID && time.Since(e.lastLeaderPing) > e.cfg.ElectionTimeout {
+		e.leaderID = ""
+	}
+	e.mu.Unlock()
 }
 
-func (e *Quasar) tryElect(ctx context.Context) error {
-	e.mu.Lock()
-	nextEpoch := e.epoch + 1
-	localH := e.height
-	e.epoch = nextEpoch
-	e.lastLeaderPing = time.Now()
-	e.mu.Unlock()
+// pollPeers sends req on op to every other validator in parallel and returns
+// the decoded replies of those that answered within one election timeout.
+func (e *Quasar) pollPeers(ctx context.Context, op uint16, req *viewChangeReq) map[string]viewChangeResp {
+	reqBytes := encodeViewChangeReq(req)
+	rctx, cancel := context.WithTimeout(ctx, e.cfg.ElectionTimeout)
+	defer cancel()
 
-	reqBytes := encodeViewChangeReq(&viewChangeReq{
-		CandidateID: e.cfg.NodeID,
-		Epoch:       nextEpoch,
-		Height:      localH,
-	})
-	digest := e.viewChangeDigest(nextEpoch, e.cfg.NodeID)
-
-	var (
-		wg       sync.WaitGroup
-		mu       sync.Mutex
-		grants   = 1
-		maxPeerH = localH
-		maxPeer  = ""
-		higherEp uint64
-	)
+	type reply struct {
+		peer string
+		resp viewChangeResp
+		ok   bool
+	}
+	replies := make(chan reply, len(e.valOrder))
+	peers := 0
 	for _, pid := range e.valOrder {
 		if pid == e.cfg.NodeID {
 			continue
 		}
-		wg.Add(1)
+		peers++
 		go func(peerID string) {
-			defer wg.Done()
-			rctx, cancel := context.WithTimeout(ctx, defaultRPCTimeout)
-			defer cancel()
-			rawResp, err := e.callPeerBin(rctx, peerID, ZAPOpViewChange, reqBytes)
+			raw, err := e.callPeerBin(rctx, peerID, op, reqBytes)
 			if err != nil {
+				replies <- reply{}
 				return
 			}
-			vr, err := decodeViewChangeResp(rawResp)
-			if err != nil {
-				return
-			}
-			mu.Lock()
-			defer mu.Unlock()
-			if vr.Epoch > nextEpoch && vr.Epoch > higherEp {
-				higherEp = vr.Epoch
-			}
-			if !vr.Granted {
-				if vr.Height > maxPeerH {
-					maxPeerH = vr.Height
-					maxPeer = peerID
-				}
-				return
-			}
-			pv := e.validators[peerID]
-			if pv == nil {
-				return
-			}
-			bsig, err := bls.SignatureFromBytes(vr.SigBLS)
-			if err != nil || !bls.Verify(pv.blsPub, bsig, digest) {
-				return
-			}
-			if !pv.mldsaPub.VerifySignatureCtx(digest, vr.SigMLDSA, []byte(quasarFIPSContext)) {
-				return
-			}
-			grants++
-			if vr.Height > maxPeerH {
-				maxPeerH = vr.Height
-				maxPeer = peerID
-			}
+			vr, err := decodeViewChangeResp(raw)
+			replies <- reply{peer: peerID, resp: vr, ok: err == nil}
 		}(pid)
 	}
-	wg.Wait()
+
+	out := make(map[string]viewChangeResp, peers)
+	for i := 0; i < peers; i++ {
+		select {
+		case r := <-replies:
+			if r.ok {
+				out[r.peer] = r.resp
+			}
+		case <-rctx.Done():
+			return out
+		}
+	}
+	return out
+}
+
+// tryElect runs an election in two phases. The pre-vote probe changes no state
+// anywhere: the epoch only advances once a quorum of peers, none hearing from a
+// live leader, confirms this node's log is not behind theirs. A node that is
+// behind, or that cannot reach a quorum, backs off without raising the epoch or
+// disturbing the leader; a node behind a peer syncs from it instead.
+func (e *Quasar) tryElect(ctx context.Context) error {
+	e.mu.Lock()
+	e.nextElection = time.Now().Add(e.cfg.ElectionTimeout)
+	nextEpoch := e.epoch + 1
+	localH := e.acceptedHeightLocked()
+	e.mu.Unlock()
+
+	votes := 1
+	var ahead string
+	aheadH := localH
+	for pid, pr := range e.pollPeers(ctx, ZAPOpPreVote, &viewChangeReq{CandidateID: e.cfg.NodeID, Epoch: nextEpoch, Height: localH}) {
+		if pr.Granted {
+			votes++
+		}
+		if pr.Height > aheadH {
+			aheadH = pr.Height
+			ahead = pid
+		}
+	}
+	if ahead != "" {
+		go func() { _ = e.SyncFromPeer(e.ctx, ahead) }()
+		return ErrQuorumLost
+	}
+	if votes < e.threshold {
+		return ErrQuorumLost
+	}
+
+	e.mu.Lock()
+	if e.epoch+1 != nextEpoch || e.leaderLiveLocked() {
+		e.mu.Unlock()
+		return ErrQuorumLost
+	}
+	e.epoch = nextEpoch
+	e.mu.Unlock()
+
+	digest := e.viewChangeDigest(nextEpoch, e.cfg.NodeID)
+	grants := 1
+	var higherEp uint64
+	for pid, vr := range e.pollPeers(ctx, ZAPOpViewChange, &viewChangeReq{CandidateID: e.cfg.NodeID, Epoch: nextEpoch, Height: localH}) {
+		if vr.Epoch > nextEpoch && vr.Epoch > higherEp {
+			higherEp = vr.Epoch
+		}
+		if !vr.Granted {
+			continue
+		}
+		pv := e.validators[pid]
+		if pv == nil {
+			continue
+		}
+		bsig, err := bls.SignatureFromBytes(vr.SigBLS)
+		if err != nil || !bls.Verify(pv.blsPub, bsig, digest) {
+			continue
+		}
+		if !pv.mldsaPub.VerifySignatureCtx(digest, vr.SigMLDSA, []byte(quasarFIPSContext)) {
+			continue
+		}
+		grants++
+	}
 
 	if higherEp > nextEpoch {
 		e.mu.Lock()
@@ -2008,21 +2266,20 @@ func (e *Quasar) tryElect(ctx context.Context) error {
 		e.mu.Unlock()
 		return ErrQuorumLost
 	}
-	if maxPeer != "" && maxPeerH > localH {
-		_ = e.SyncFromPeer(ctx, maxPeer)
-	}
 	if grants < e.threshold {
-		e.quorumHealthy.Store(false)
 		return ErrQuorumLost
 	}
 
+	// Queued entries belong to the previous leader's log; lead only once they are applied.
+	if tail := e.finTail.Load(); e.waitApplied(tail, e.cfg.ElectionTimeout) < tail {
+		return ErrQuorumLost
+	}
 	e.mu.Lock()
 	if e.epoch == nextEpoch {
 		e.leaderID = e.cfg.NodeID
 		e.lastLeaderPing = time.Now()
 	}
 	e.mu.Unlock()
-	e.quorumHealthy.Store(true)
 	e.sendHeartbeats()
 	return nil
 }
@@ -2115,8 +2372,7 @@ func (e *Quasar) syncFromPeerInternal(ctx context.Context, peerID string, forceS
 			}
 			e.lastHash = resp.SnapLastHash
 			e.lastStateHash = restoredSH
-			e.logBaseHeight = resp.SnapHeight
-			e.logEntries = nil
+			e.log.reset(resp.SnapHeight)
 			e.walSinceCompact = 0
 			e.notifyHeightLocked()
 			e.mu.Unlock()
@@ -2135,11 +2391,19 @@ func (e *Quasar) syncFromPeerInternal(ctx context.Context, peerID string, forceS
 			continue
 		}
 
-		// Verify all Quasar PQ certificates in the sync batch in parallel across CPU cores.
+		// Skip entries applied while the request was in flight, then verify the
+		// rest in parallel on at most half the cores so heartbeats keep running.
+		received := len(resp.Entries)
+		e.mu.RLock()
+		curH := e.height
+		e.mu.RUnlock()
+		for len(resp.Entries) > 0 && resp.Entries[0].Height <= curH {
+			resp.Entries = resp.Entries[1:]
+		}
 		if len(resp.Entries) > 0 {
 			verErrs := make([]error, len(resp.Entries))
 			var vwg sync.WaitGroup
-			sem := make(chan struct{}, 8)
+			sem := make(chan struct{}, max(1, runtime.GOMAXPROCS(0)/2))
 			for idx := range resp.Entries {
 				vwg.Add(1)
 				sem <- struct{}{}
@@ -2163,7 +2427,7 @@ func (e *Quasar) syncFromPeerInternal(ctx context.Context, peerID string, forceS
 			}
 		}
 
-		if !resp.HasMore || len(resp.Entries) == 0 {
+		if !resp.HasMore || received == 0 {
 			return nil
 		}
 	}
@@ -2224,10 +2488,10 @@ func (e *Quasar) forwardToLeader(ctx context.Context, leaderID string, payloads 
 		return nil, resp.LeaderID, errors.New(resp.Err)
 	}
 	if resp.Entry != nil {
-		if err := e.VerifyCert(*resp.Entry); err == nil {
-			e.mu.RLock()
-			curH := e.height
-			e.mu.RUnlock()
+		e.mu.RLock()
+		curH := e.height
+		e.mu.RUnlock()
+		if resp.Entry.Height > curH && e.VerifyCert(*resp.Entry) == nil {
 			if resp.Entry.Height > curH+1 {
 				_ = e.SyncFromPeer(ctx, leaderID)
 			}
@@ -2250,6 +2514,20 @@ func (e *Quasar) callPeerBin(ctx context.Context, peerID string, op uint16, payl
 	pv, ok := e.validators[peerID]
 	if !ok {
 		return nil, fmt.Errorf("quasar: unknown peer %q", peerID)
+	}
+	ps := e.slots[peerID]
+	if ps == nil {
+		return nil, fmt.Errorf("quasar: unknown peer %q", peerID)
+	}
+	slot := ps.control
+	if op == ZAPOpPropose || op == ZAPOpFinalized {
+		slot = ps.data
+	}
+	select {
+	case slot <- struct{}{}:
+		defer func() { <-slot }()
+	default:
+		return nil, errPeerBusy
 	}
 	msg, err := encodeZAPRaw(op, payload)
 	if err != nil {

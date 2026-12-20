@@ -87,6 +87,8 @@ type StatusSnapshot struct {
 	Validators    int
 	Threshold     int
 	QuorumHealthy bool
+	Lag           uint64
+	Ready         bool
 	PurePQ        bool
 	Crypto        string
 }
@@ -193,10 +195,15 @@ func (m *treeStateMachine) applyPayload(height uint64, tsMs int64, payload []byt
 	return quasar.Result{Data: rawResp}, triggers
 }
 
-func (m *treeStateMachine) Snapshot() ([]byte, [32]byte) {
-	snap := m.tree.ExportSnapshot(0)
-	raw, _ := MarshalSnapshotJSON(snap)
-	return raw, m.tree.StateHash()
+// Capture copies the tree under the apply lock; sorting and JSON encoding of
+// the copy run in the returned encoder, outside any lock.
+func (m *treeStateMachine) Capture() (func() []byte, [32]byte) {
+	snap, sh := m.tree.captureSnapshot()
+	return func() []byte {
+		snap.sortDeterministic()
+		raw, _ := MarshalSnapshotJSON(snap)
+		return raw
+	}, sh
 }
 
 func (m *treeStateMachine) Restore(data []byte) ([32]byte, error) {
@@ -340,6 +347,8 @@ func (e *Engine) Status() StatusSnapshot {
 		Validators:    st.Validators,
 		Threshold:     st.Threshold,
 		QuorumHealthy: st.QuorumHealthy,
+		Lag:           st.Lag,
+		Ready:         st.Ready,
 		PurePQ:        st.PurePQ,
 		Crypto:        st.Crypto,
 	}

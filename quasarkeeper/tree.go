@@ -269,42 +269,29 @@ func (t *Tree) Stats() (znodeCount int, ephemeralCount int, approxDataBytes int6
 	return len(t.nodes), int(t.ephemerals), t.approxBytes
 }
 
-// ExportSnapshot returns a deterministic sorted snapshot of the entire znode tree.
-func (t *Tree) ExportSnapshot(lastHeight uint64) TreeSnapshot {
+// captureSnapshot copies the znode tree and active sessions together with the
+// matching StateHash under one read lock, without sorting or encoding. Data and
+// ACLs are replaced on write, never mutated in place, so the copy shares them.
+func (t *Tree) captureSnapshot() (TreeSnapshot, [32]byte) {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
 
-	paths := make([]string, 0, len(t.nodes))
-	for p := range t.nodes {
-		paths = append(paths, p)
-	}
-	sort.Strings(paths)
-
 	snap := TreeSnapshot{
-		Zxid:       t.zxid,
-		LastHeight: lastHeight,
-		ExactSeq:   true,
-		Nodes:      make([]ZNode, 0, len(paths)),
-		Sessions:   make([]SessionRecord, 0, len(t.sessions)),
+		Zxid:     t.zxid,
+		ExactSeq: true,
+		Nodes:    make([]ZNode, 0, len(t.nodes)),
+		Sessions: make([]SessionRecord, 0, len(t.sessions)),
 	}
-	for _, p := range paths {
-		n := t.nodes[p]
-		cp := ZNode{
+	for _, n := range t.nodes {
+		snap.Nodes = append(snap.Nodes, ZNode{
 			Path:       n.Path,
-			Data:       append([]byte(nil), n.Data...),
-			ACLs:       append([]ACL(nil), n.ACLs...),
+			Data:       n.Data,
+			ACLs:       n.ACLs,
 			Stat:       n.Stat,
 			SeqCounter: n.SeqCounter,
-		}
-		snap.Nodes = append(snap.Nodes, cp)
+		})
 	}
-	sids := make([]int64, 0, len(t.sessions))
-	for id := range t.sessions {
-		sids = append(sids, id)
-	}
-	sort.Slice(sids, func(i, j int) bool { return sids[i] < sids[j] })
-	for _, id := range sids {
-		sr := t.sessions[id]
+	for _, sr := range t.sessions {
 		snap.Sessions = append(snap.Sessions, SessionRecord{
 			ID:        sr.ID,
 			TimeoutMs: sr.TimeoutMs,
@@ -312,6 +299,21 @@ func (t *Tree) ExportSnapshot(lastHeight uint64) TreeSnapshot {
 			CreatedMs: sr.CreatedMs,
 		})
 	}
+	return snap, t.stateHash
+}
+
+// sortDeterministic orders nodes by path and sessions by ID.
+func (s *TreeSnapshot) sortDeterministic() {
+	sort.Slice(s.Nodes, func(i, j int) bool { return s.Nodes[i].Path < s.Nodes[j].Path })
+	sort.Slice(s.Sessions, func(i, j int) bool { return s.Sessions[i].ID < s.Sessions[j].ID })
+}
+
+// ExportSnapshot returns a deterministic sorted snapshot of the entire znode
+// tree. The returned Data and ACLs are shared with the tree and must not be modified.
+func (t *Tree) ExportSnapshot(lastHeight uint64) TreeSnapshot {
+	snap, _ := t.captureSnapshot()
+	snap.LastHeight = lastHeight
+	snap.sortDeterministic()
 	return snap
 }
 

@@ -218,7 +218,9 @@ func (m *fsmStateMachine) recordResp(height uint64, slot int, resp any) {
 	m.respMu.Unlock()
 }
 
-func (m *fsmStateMachine) Snapshot() ([]byte, [32]byte) {
+// Capture takes the FSM snapshot under the engine's apply lock and persists it
+// from the returned encoder, outside any lock.
+func (m *fsmStateMachine) Capture() (func() []byte, [32]byte) {
 	m.mu.RLock()
 	lastIdx := m.lastIndex
 	sh := m.stateHash
@@ -226,20 +228,21 @@ func (m *fsmStateMachine) Snapshot() ([]byte, [32]byte) {
 
 	snap, err := m.fsm.Snapshot()
 	if err != nil {
-		return nil, sh
+		return func() []byte { return nil }, sh
 	}
-	defer snap.Release()
-
-	sink := &memSnapshotSink{id: fmt.Sprintf("quasar-raft-%d", lastIdx)}
-	if err := snap.Persist(sink); err != nil {
-		return nil, sh
-	}
-	body := sink.buf.Bytes()
-	out := make([]byte, 40+len(body))
-	binary.BigEndian.PutUint64(out[0:8], lastIdx)
-	copy(out[8:40], sh[:])
-	copy(out[40:], body)
-	return out, sh
+	return func() []byte {
+		defer snap.Release()
+		sink := &memSnapshotSink{id: fmt.Sprintf("quasar-raft-%d", lastIdx)}
+		if err := snap.Persist(sink); err != nil {
+			return nil
+		}
+		body := sink.buf.Bytes()
+		out := make([]byte, 40+len(body))
+		binary.BigEndian.PutUint64(out[0:8], lastIdx)
+		copy(out[8:40], sh[:])
+		copy(out[40:], body)
+		return out
+	}, sh
 }
 
 func (m *fsmStateMachine) Restore(data []byte) ([32]byte, error) {
