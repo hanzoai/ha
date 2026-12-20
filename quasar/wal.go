@@ -51,6 +51,30 @@ type walStore struct {
 	doneCh       chan struct{}
 }
 
+// Releases before 1.3 named their segments and snapshot differently and framed
+// entries differently. This log reads neither, so a data dir that holds them is
+// one it must not open: it would create an empty segment beside them and the node
+// would come up healthy with no tree.
+const (
+	earlierSegPrefix = "quasarkeeper.wal."
+	earlierSnapName  = "quasarkeeper.snap"
+)
+
+// earlierFormat names the files in dir that a release before 1.3 wrote.
+func earlierFormat(dir string) []string {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil
+	}
+	var found []string
+	for _, de := range entries {
+		if n := de.Name(); strings.HasPrefix(n, earlierSegPrefix) || strings.HasPrefix(n, earlierSnapName) {
+			found = append(found, n)
+		}
+	}
+	return found
+}
+
 func walSegmentPath(dir string, seq uint64) string {
 	return filepath.Join(dir, fmt.Sprintf("%s%016d", walSegPrefix, seq))
 }
@@ -64,6 +88,12 @@ func openWAL(dir string, syncInterval time.Duration) (*walStore, error) {
 	}
 	if err := os.MkdirAll(dir, 0o750); err != nil {
 		return nil, fmt.Errorf("quasar: mkdir data dir %q: %w", dir, err)
+	}
+	if old := earlierFormat(dir); len(old) > 0 {
+		return nil, fmt.Errorf("quasar: data dir %q holds %d file(s) written by a release before 1.3 (first: %s); "+
+			"this release cannot read them and would start with an empty tree: "+
+			"move the tree into a fresh data dir with `quasarkeeper migrate`, or run the release that wrote them",
+			dir, len(old), old[0])
 	}
 	w := &walStore{
 		dir:          dir,
