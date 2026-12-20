@@ -50,6 +50,9 @@ func main() {
 		case "pki":
 			runPKI(os.Args[2:])
 			return
+		case "check":
+			runCheck(os.Args[2:])
+			return
 		}
 	}
 	runServer(os.Args[1:])
@@ -68,11 +71,8 @@ func runServer(args []string) {
 		importFile    = fs.String("import-snapshot", envOr("QUASAR_KEEPER_IMPORT_SNAPSHOT", ""), "optional JSON znode snapshot file to seed on cold start")
 		tlsServerName = fs.String("tls-server-name", envOr("QUASAR_KEEPER_TLS_SERVER_NAME", "hanzo-pq-zap.internal"), "TLS ServerName verified on peer ML-DSA-65 certificates")
 		purePQ        = fs.Bool("pure-pq", envOr("QUASAR_KEEPER_PURE_PQ", "true") != "false", "require Pure-PQ mTLS 1.3 (ML-KEM-1024 + ML-DSA-65) on ZAP")
-		kmsURL        = fs.String("kms-url", envOr("QUASAR_KEEPER_KMS_URL", "https://kms.hanzo.ai"), "Hanzo KMS base URL")
-		kmsIdentity   = fs.String("kms-identity", envOr("QUASAR_KEEPER_KMS_IDENTITY", ""), "KMS machine identity ID bound to this pod's IAM workload token")
-		kmsJWTFile    = fs.String("kms-jwt-file", envOr("QUASAR_KEEPER_KMS_JWT_FILE", "/var/run/secrets/kubernetes.io/serviceaccount/token"), "IAM workload token exchanged for KMS access")
-		kmsProject    = fs.String("kms-project", envOr("QUASAR_KEEPER_KMS_PROJECT", "hanzo"), "KMS project slug")
-		kmsEnv        = fs.String("kms-env", envOr("QUASAR_KEEPER_KMS_ENV", "prod"), "KMS environment slug")
+		kmsURL        = fs.String("kms-url", envOr("QUASAR_KEEPER_KMS_URL", "https://api.hanzo.ai"), "Hanzo KMS base URL; the IAM workload token comes from HANZO_SA_TOKEN and HANZO_IAM_URL")
+		kmsEnv        = fs.String("kms-env", envOr("QUASAR_KEEPER_KMS_ENV", "prod"), "KMS environment")
 		kmsPath       = fs.String("kms-path", envOr("QUASAR_KEEPER_KMS_PATH", "/quasarkeeper"), "KMS folder: members/<id>/{seed,tls.crt,tls.key} and shared/{ca.crt,validators}")
 	)
 	_ = fs.Parse(args)
@@ -91,22 +91,10 @@ func runServer(args []string) {
 	)
 	if peers := parsePeers(*peersSpec); len(peers) > 0 {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-		kms := newKMSClient(*kmsURL, *kmsIdentity, *kmsJWTFile, *kmsProject, *kmsEnv)
-		mine, merr := kms.secrets(ctx, *kmsPath+"/members/"+*nodeID, "seed", "tls.crt", "tls.key")
-		shared, serr := kms.secrets(ctx, *kmsPath+"/shared", "ca.crt", "validators")
+		tlsCfg, localKeys, validators, err = loadMemberKeys(ctx, newKMSClient(*kmsURL, *kmsEnv), *kmsPath, *nodeID, peers, *tlsServerName)
 		cancel()
-		if merr != nil || serr != nil {
-			logger.Error("read keys from KMS failed", "member", merr, "shared", serr)
-			os.Exit(1)
-		}
-		tlsCfg, err = loadPurePQTLS([]byte(mine["tls.crt"]), []byte(mine["tls.key"]), []byte(shared["ca.crt"]), *tlsServerName)
 		if err != nil {
-			logger.Error("load Pure-PQ TLS failed", "err", err)
-			os.Exit(1)
-		}
-		localKeys, validators, err = clusterIdentity(*nodeID, []byte(mine["seed"]), []byte(shared["validators"]), peers)
-		if err != nil {
-			logger.Error("validator identity refused", "err", err)
+			logger.Error("load member keys failed", "err", err)
 			os.Exit(1)
 		}
 	} else {
@@ -332,10 +320,17 @@ func envOr(key, fallback string) string {
 	return fallback
 }
 
-func loadPurePQTLS(certPEM, keyPEM, caPEM []byte, serverName string) (*tls.Config, error) {
+func loadPurePQTLS(certPEM, keyPEM, caPEM []byte, serverName, id string) (*tls.Config, error) {
 	cert, err := tls.X509KeyPair(certPEM, keyPEM)
 	if err != nil {
 		return nil, fmt.Errorf("load keypair: %w", err)
+	}
+	leaf, err := x509.ParseCertificate(cert.Certificate[0])
+	if err != nil {
+		return nil, fmt.Errorf("parse certificate: %w", err)
+	}
+	if leaf.Subject.CommonName != id {
+		return nil, fmt.Errorf("certificate names %q, not member %q", leaf.Subject.CommonName, id)
 	}
 	pool := x509.NewCertPool()
 	if !pool.AppendCertsFromPEM(caPEM) {
@@ -349,6 +344,68 @@ func loadPurePQTLS(certPEM, keyPEM, caPEM []byte, serverName string) (*tls.Confi
 		ClientAuth:             tls.RequireAndVerifyClientCert,
 		SessionTicketsDisabled: true,
 	}), nil
+}
+
+// loadMemberKeys reads one member's seed, certificate and key, and the shared CA
+// and validator set, from KMS, and returns what the engine runs on.
+func loadMemberKeys(ctx context.Context, kms *kmsClient, dir, id string, peers map[string]string, serverName string) (*tls.Config, *quasarkeeper.ValidatorKeyPair, []quasarkeeper.ValidatorIdentity, error) {
+	mine, err := kms.secrets(ctx, dir+"/members/"+id, "seed", "tls.crt", "tls.key")
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	shared, err := kms.secrets(ctx, dir+"/shared", "ca.crt", "validators")
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	tlsCfg, err := loadPurePQTLS([]byte(mine["tls.crt"]), []byte(mine["tls.key"]), []byte(shared["ca.crt"]), serverName, id)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	kp, validators, err := clusterIdentity(id, []byte(mine["seed"]), []byte(shared["validators"]), peers)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return tlsCfg, kp, validators, nil
+}
+
+// runCheck loads every member's keys from KMS as this pod and verifies them, so
+// a missing grant, a wrong path or a key that belongs to another member shows
+// before any member is stopped. It prints member names and results, no values.
+func runCheck(args []string) {
+	fs := flag.NewFlagSet("check", flag.ExitOnError)
+	var (
+		peersSpec     = fs.String("peers", envOr("QUASAR_KEEPER_PEERS", ""), "comma-separated id=host:port list of all Quasar validators")
+		tlsServerName = fs.String("tls-server-name", envOr("QUASAR_KEEPER_TLS_SERVER_NAME", "hanzo-pq-zap.internal"), "TLS ServerName verified on peer ML-DSA-65 certificates")
+		kmsURL        = fs.String("kms-url", envOr("QUASAR_KEEPER_KMS_URL", "https://api.hanzo.ai"), "Hanzo KMS base URL")
+		kmsEnv        = fs.String("kms-env", envOr("QUASAR_KEEPER_KMS_ENV", "prod"), "KMS environment")
+		kmsPath       = fs.String("kms-path", envOr("QUASAR_KEEPER_KMS_PATH", "/quasarkeeper"), "KMS folder")
+	)
+	_ = fs.Parse(args)
+	peers := parsePeers(*peersSpec)
+	if len(peers) == 0 {
+		fmt.Fprintln(os.Stderr, "usage: quasarkeeper check --peers id=host:port,...")
+		os.Exit(2)
+	}
+	ids := make([]string, 0, len(peers))
+	for id := range peers {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	kms := newKMSClient(*kmsURL, *kmsEnv)
+	failed := false
+	for _, id := range ids {
+		if _, _, _, err := loadMemberKeys(ctx, kms, *kmsPath, id, peers, *tlsServerName); err != nil {
+			fmt.Printf("%s FAIL %v\n", id, err)
+			failed = true
+			continue
+		}
+		fmt.Printf("%s ok\n", id)
+	}
+	if failed {
+		os.Exit(1)
+	}
 }
 
 // requireLoopback refuses any admin address that is not on the loopback interface.

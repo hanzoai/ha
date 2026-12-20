@@ -10,14 +10,17 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -181,81 +184,81 @@ func TestClusterIdentityBindsSeedToPublishedKey(t *testing.T) {
 	}
 }
 
-// The KMS client logs in with the pod's workload token, reads each value from
-// its own path, and logs in again after a token is refused.
+// The KMS client exchanges the pod's projected IAM token for an access token
+// (RFC 7523) and reads each value from its own path under the caller's org. A
+// token IAM refuses, or a secret KMS does not hold, gives no value.
 func TestKMSClientReadsMemberSecrets(t *testing.T) {
-	jwt := filepath.Join(t.TempDir(), "token")
-	if err := os.WriteFile(jwt, []byte("workload-token\n"), 0o600); err != nil {
+	assertion := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(assertion, []byte("pod-assertion\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	var logins atomic.Int32
-	expire := atomic.Bool{}
+	var exchanges atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
-		case r.URL.Path == "/v1/auth/kubernetes-auth/login" && r.Method == http.MethodPost:
-			var in map[string]string
-			_ = json.NewDecoder(r.Body).Decode(&in)
-			if in["identityId"] != "ident-1" || in["jwt"] != "workload-token" {
-				http.Error(w, "denied", http.StatusUnauthorized)
+		case r.URL.Path == "/v1/iam/oauth/token" && r.Method == http.MethodPost:
+			_ = r.ParseForm()
+			if r.PostForm.Get("grant_type") != "urn:ietf:params:oauth:grant-type:jwt-bearer" || r.PostForm.Get("assertion") != "pod-assertion" {
+				http.Error(w, `{"error":"invalid_grant"}`, http.StatusBadRequest)
 				return
 			}
-			n := logins.Add(1)
-			_ = json.NewEncoder(w).Encode(map[string]string{"accessToken": "tok-" + string(rune('0'+n))})
-		case strings.HasPrefix(r.URL.Path, "/v3/secrets/raw/"):
-			if expire.CompareAndSwap(true, false) {
-				http.Error(w, "expired", http.StatusUnauthorized)
-				return
-			}
-			if !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer tok-") {
+			exchanges.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "access-1", "expires_in": 3600})
+		case strings.HasPrefix(r.URL.Path, "/v1/kms/secrets/"):
+			if r.Header.Get("Authorization") != "Bearer access-1" {
 				http.Error(w, "no token", http.StatusUnauthorized)
 				return
 			}
-			q := r.URL.Query()
-			if q.Get("workspaceSlug") != "hanzo" || q.Get("environment") != "prod" {
+			if r.URL.Query().Get("env") != "prod" {
 				http.Error(w, "scope", http.StatusForbidden)
 				return
 			}
-			name := strings.TrimPrefix(r.URL.Path, "/v3/secrets/raw/")
-			value := q.Get("secretPath") + "|" + name
-			if name == "empty" {
+			name := strings.TrimPrefix(r.URL.Path, "/v1/kms/secrets/")
+			value := name
+			if strings.HasSuffix(name, "/empty") {
 				value = ""
 			}
-			_ = json.NewEncoder(w).Encode(map[string]any{"secret": map[string]string{"secretValue": value}})
+			if strings.HasSuffix(name, "/missing") {
+				http.NotFound(w, r)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]string{"env": "prod", "name": path.Base(name), "value": value})
 		default:
 			http.NotFound(w, r)
 		}
 	}))
 	defer srv.Close()
+	t.Setenv("HANZO_IAM_URL", srv.URL)
+	t.Setenv("HANZO_SA_TOKEN", assertion)
 
-	k := newKMSClient(srv.URL+"/", "ident-1", jwt, "hanzo", "prod")
+	k := newKMSClient(srv.URL+"/", "prod")
 	ctx := context.Background()
 	got, err := k.secrets(ctx, "/quasarkeeper/members/q-1", "seed", "tls.key")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got["seed"] != "/quasarkeeper/members/q-1|seed" || got["tls.key"] != "/quasarkeeper/members/q-1|tls.key" {
+	if got["seed"] != "quasarkeeper/members/q-1/seed" || got["tls.key"] != "quasarkeeper/members/q-1/tls.key" {
 		t.Fatalf("values: %v", got)
 	}
-	if logins.Load() != 1 {
-		t.Fatalf("logins: %d, want 1", logins.Load())
+	if exchanges.Load() != 1 {
+		t.Fatalf("exchanges: %d, want 1", exchanges.Load())
 	}
-	expire.Store(true)
-	if _, err := k.secret(ctx, "/quasarkeeper/shared", "ca.crt"); err == nil {
-		t.Fatal("a refused token returned a value")
-	}
-	if v, err := k.secret(ctx, "/quasarkeeper/shared", "ca.crt"); err != nil || v != "/quasarkeeper/shared|ca.crt" {
-		t.Fatalf("after refresh: %q %v", v, err)
-	}
-	if logins.Load() != 2 {
-		t.Fatalf("logins after refusal: %d, want 2", logins.Load())
-	}
-	if _, err := k.secret(ctx, "/quasarkeeper/shared", "empty"); err == nil {
+	if _, err := k.secret(ctx, "access-1", "/quasarkeeper/shared", "empty"); err == nil {
 		t.Fatal("an empty secret was accepted")
 	}
+	if _, err := k.secret(ctx, "access-1", "/quasarkeeper/shared", "missing"); err == nil {
+		t.Fatal("a missing secret returned a value")
+	}
+	if _, err := k.secret(ctx, "stale", "/quasarkeeper/shared", "ca.crt"); err == nil {
+		t.Fatal("a refused token returned a value")
+	}
 
-	bad := newKMSClient(srv.URL, "other", jwt, "hanzo", "prod")
-	if _, err := bad.secret(ctx, "/x", "y"); err == nil {
-		t.Fatal("login with the wrong identity succeeded")
+	if err := os.WriteFile(assertion, []byte("another-pod\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	short, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+	defer cancel()
+	if _, err := k.secrets(short, "/quasarkeeper/shared", "ca.crt"); err == nil {
+		t.Fatal("an assertion IAM refuses read a secret")
 	}
 }
 
@@ -274,7 +277,7 @@ func TestMintedMemberCertsHandshake(t *testing.T) {
 	}
 	const name = "quasarkeeper.hanzo.internal"
 	load := func(b *pkiBundle, id string) *tls.Config {
-		cfg, err := loadPurePQTLS([]byte(b.Members[id]["tls.crt"]), []byte(b.Members[id]["tls.key"]), []byte(b.CA), name)
+		cfg, err := loadPurePQTLS([]byte(b.Members[id]["tls.crt"]), []byte(b.Members[id]["tls.key"]), []byte(b.CA), name, id)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -319,5 +322,81 @@ func TestMintedMemberCertsHandshake(t *testing.T) {
 	}
 	if serr, cerr := handshake(load(a, ids[0]), load(other, ids[1])); serr == nil && cerr == nil {
 		t.Fatal("a member of another authority completed the handshake")
+	}
+}
+
+// A member loads its keys from KMS with the pod's IAM identity, and the load
+// refuses what would strand it later: another member's certificate in its
+// folder, or a seed that does not belong to the published identity.
+func TestLoadMemberKeysFromKMS(t *testing.T) {
+	ids := []string{"quasarkeeper-0", "quasarkeeper-1", "quasarkeeper-2"}
+	peers := map[string]string{}
+	seeds := map[string][]byte{}
+	var set []quasarkeeper.ValidatorIdentity
+	for i, id := range ids {
+		peers[id] = fmt.Sprintf("10.0.0.%d:9234", i+1)
+		seeds[id] = bytes.Repeat([]byte{byte(i + 1)}, 32)
+		kp, err := quasarkeeper.DeriveValidatorKeyPair(seeds[id], id, peers[id])
+		if err != nil {
+			t.Fatal(err)
+		}
+		set = append(set, kp.Identity())
+	}
+	published, _ := json.Marshal(set)
+	bundle, err := mintPKI(ids)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	store := map[string]string{"quasarkeeper/shared/ca.crt": bundle.CA, "quasarkeeper/shared/validators": string(published)}
+	for _, id := range ids {
+		store["quasarkeeper/members/"+id+"/seed"] = string(seeds[id])
+		store["quasarkeeper/members/"+id+"/tls.crt"] = bundle.Members[id]["tls.crt"]
+		store["quasarkeeper/members/"+id+"/tls.key"] = bundle.Members[id]["tls.key"]
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/iam/oauth/token" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "access", "expires_in": 3600})
+			return
+		}
+		mu.Lock()
+		v, ok := store[strings.TrimPrefix(r.URL.Path, "/v1/kms/secrets/")]
+		mu.Unlock()
+		if !ok || r.Header.Get("Authorization") != "Bearer access" || r.URL.Query().Get("env") != "prod" {
+			http.NotFound(w, r)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]string{"value": v})
+	}))
+	defer srv.Close()
+	assertion := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(assertion, []byte("pod-assertion"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HANZO_IAM_URL", srv.URL)
+	t.Setenv("HANZO_SA_TOKEN", assertion)
+
+	k := newKMSClient(srv.URL, "prod")
+	ctx := context.Background()
+	for _, id := range ids {
+		cfg, kp, vals, err := loadMemberKeys(ctx, k, "/quasarkeeper", id, peers, "quasarkeeper.hanzo.internal")
+		if err != nil || cfg == nil || kp.Identity().NodeID != id || len(vals) != 3 {
+			t.Fatalf("%s: %v", id, err)
+		}
+	}
+
+	mu.Lock()
+	store["quasarkeeper/members/quasarkeeper-1/tls.crt"] = bundle.Members["quasarkeeper-0"]["tls.crt"]
+	store["quasarkeeper/members/quasarkeeper-1/tls.key"] = bundle.Members["quasarkeeper-0"]["tls.key"]
+	mu.Unlock()
+	if _, _, _, err := loadMemberKeys(ctx, k, "/quasarkeeper", "quasarkeeper-1", peers, "quasarkeeper.hanzo.internal"); err == nil {
+		t.Fatal("another member's certificate was accepted")
+	}
+	mu.Lock()
+	store["quasarkeeper/members/quasarkeeper-2/seed"] = string(seeds["quasarkeeper-0"])
+	mu.Unlock()
+	if _, _, _, err := loadMemberKeys(ctx, k, "/quasarkeeper", "quasarkeeper-2", peers, "quasarkeeper.hanzo.internal"); err == nil {
+		t.Fatal("another member's seed was accepted")
 	}
 }
