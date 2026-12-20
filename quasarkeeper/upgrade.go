@@ -102,7 +102,13 @@ func upgradeLegacy(dir string, logger *slog.Logger) error {
 			return err
 		}
 		for _, ent := range ents {
-			if ent.Height <= height {
+			if ent.Height < height {
+				continue
+			}
+			if ent.Height == height {
+				// The entry the snapshot ends at: its epoch is the log's epoch and
+				// its recorded hash is the snapshot's.
+				lastEpoch, lastStateHash = ent.Epoch, ent.StateHash
 				continue
 			}
 			if ent.Height != height+1 {
@@ -144,7 +150,10 @@ func upgradeLegacy(dir string, logger *slog.Logger) error {
 	if err := os.MkdirAll(filepath.Join(dir, legacyDirName), 0o750); err != nil {
 		return err
 	}
-	for _, p := range append(walPaths, snapPath) {
+	// The snapshot moves first: a crash between the moves leaves a log with no
+	// snapshot under it, which the next attempt refuses, instead of a snapshot
+	// with no log tail, which it would convert to an older state.
+	for _, p := range append([]string{snapPath}, walPaths...) {
 		if p == "" {
 			continue
 		}

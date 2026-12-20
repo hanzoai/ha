@@ -9,9 +9,11 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"hash/crc32"
 	"io"
 	"log/slog"
 	"os"
@@ -366,6 +368,126 @@ func listDir(t *testing.T, dir string) []string {
 		return nil
 	})
 	return out
+}
+
+// The old files move into legacy/ snapshot first. A move that stops half way
+// leaves either everything where it was, so the retry converts the full state,
+// or a log with no snapshot under it, which the retry refuses; it never leaves a
+// snapshot with the log tail already gone, which would convert to an older state.
+func TestUpgradeInterruptedMoveNeverConvertsToOlderState(t *testing.T) {
+	want := loadManifest(t).Members[0]
+	quiet := slog.New(slog.NewTextHandler(io.Discard, nil))
+	block := func(t *testing.T, dir, name string) string {
+		t.Helper()
+		p := filepath.Join(dir, legacyDirName, name)
+		if err := os.MkdirAll(filepath.Join(p, "occupied"), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	t.Run("snapshot move refused", func(t *testing.T) {
+		dir := t.TempDir()
+		copyDir(t, filepath.Join(fixtureDir, "member-0"), dir)
+		blocker := block(t, dir, legacySnapName)
+		if err := upgradeLegacy(dir, quiet); err == nil {
+			t.Fatal("upgrade succeeded though the snapshot could not be moved")
+		}
+		if err := os.RemoveAll(blocker); err != nil {
+			t.Fatal(err)
+		}
+		if err := upgradeLegacy(dir, quiet); err != nil {
+			t.Fatal(err)
+		}
+		snap, err := quasar.ReadSnapshotFile(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if snap.LastHeight != want.Height {
+			t.Fatalf("retry converted height %d, the old engine held %d", snap.LastHeight, want.Height)
+		}
+	})
+	t.Run("log move refused", func(t *testing.T) {
+		dir := t.TempDir()
+		copyDir(t, filepath.Join(fixtureDir, "member-0"), dir)
+		segs, _ := filepath.Glob(filepath.Join(dir, legacyWALName+".*"))
+		if len(segs) == 0 {
+			t.Fatal("fixture member has no log")
+		}
+		blocker := block(t, dir, filepath.Base(segs[0]))
+		if err := upgradeLegacy(dir, quiet); err == nil {
+			t.Fatal("upgrade succeeded though the log could not be moved")
+		}
+		if err := os.RemoveAll(blocker); err != nil {
+			t.Fatal(err)
+		}
+		if err := upgradeLegacy(dir, quiet); err == nil {
+			t.Fatal("retry converted a log whose snapshot had already moved")
+		}
+	})
+}
+
+func legacyFrame(t *testing.T, ent legacyEntry) []byte {
+	t.Helper()
+	payload, err := json.Marshal(ent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var hdr [12]byte
+	binary.BigEndian.PutUint32(hdr[0:4], legacyWALMagic)
+	binary.BigEndian.PutUint32(hdr[4:8], uint32(len(payload)))
+	binary.BigEndian.PutUint32(hdr[8:12], crc32.ChecksumIEEE(payload))
+	return append(hdr[:], payload...)
+}
+
+// A log that still holds the entry the snapshot ends at vouches for the
+// snapshot: the converted state must match the hash that entry recorded, and the
+// entry's epoch is the converted log's epoch.
+func TestUpgradeChecksSnapshotAgainstItsLastEntry(t *testing.T) {
+	quiet := slog.New(slog.NewTextHandler(io.Discard, nil))
+	snapOnly := func(t *testing.T) string {
+		dir := t.TempDir()
+		copyDir(t, filepath.Join(fixtureDir, "member-1"), dir)
+		segs, _ := filepath.Glob(filepath.Join(dir, legacyWALName+".*"))
+		for _, s := range segs {
+			if err := os.Remove(s); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return dir
+	}
+	ref := snapOnly(t)
+	if err := upgradeLegacy(ref, quiet); err != nil {
+		t.Fatal(err)
+	}
+	base, err := quasar.ReadSnapshotFile(ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	withEntry := func(t *testing.T, hash [32]byte) string {
+		dir := snapOnly(t)
+		frame := legacyFrame(t, legacyEntry{Height: base.LastHeight, Epoch: 9, StateHash: hash})
+		if err := os.WriteFile(filepath.Join(dir, legacyWALName+".0000000000000099"), frame, 0o640); err != nil {
+			t.Fatal(err)
+		}
+		return dir
+	}
+	dir := withEntry(t, base.StateHash)
+	if err := upgradeLegacy(dir, quiet); err != nil {
+		t.Fatal(err)
+	}
+	got, err := quasar.ReadSnapshotFile(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.LastEpoch != 9 {
+		t.Fatalf("converted epoch %d, the log's last entry says 9", got.LastEpoch)
+	}
+	bad := base.StateHash
+	bad[0] ^= 1
+	if err := upgradeLegacy(withEntry(t, bad), quiet); err == nil {
+		t.Fatal("snapshot accepted against a last entry that recorded another state")
+	}
 }
 
 // Roll from v1.2.4: stop all three, start the new binary one member at a time.
