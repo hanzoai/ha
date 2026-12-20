@@ -56,8 +56,8 @@ type walStore struct {
 // one it must not open: it would create an empty segment beside them and the node
 // would come up healthy with no tree.
 const (
-	earlierSegPrefix = "quasarkeeper.wal."
-	earlierSnapName  = "quasarkeeper.snap"
+	earlierWALName  = "quasarkeeper.wal" // also quasarkeeper.wal.<seq>
+	earlierSnapName = "quasarkeeper.snap"
 )
 
 // earlierFormat names the files in dir that a release before 1.3 wrote.
@@ -68,7 +68,7 @@ func earlierFormat(dir string) []string {
 	}
 	var found []string
 	for _, de := range entries {
-		if n := de.Name(); strings.HasPrefix(n, earlierSegPrefix) || strings.HasPrefix(n, earlierSnapName) {
+		if n := de.Name(); !de.IsDir() && (strings.HasPrefix(n, earlierWALName) || strings.HasPrefix(n, earlierSnapName)) {
 			found = append(found, n)
 		}
 	}
