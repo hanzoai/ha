@@ -371,9 +371,10 @@ func listDir(t *testing.T, dir string) []string {
 }
 
 // The old files move into legacy/ snapshot first. A move that stops half way
-// leaves either everything where it was, so the retry converts the full state,
-// or a log with no snapshot under it, which the retry refuses; it never leaves a
-// snapshot with the log tail already gone, which would convert to an older state.
+// leaves either everything where it was, or the snapshot in legacy/ with the
+// logs still beside the verified new snapshot. The retry converts the full state
+// either way; it never converts a snapshot with its log tail already gone, which
+// would be an older state.
 func TestUpgradeInterruptedMoveNeverConvertsToOlderState(t *testing.T) {
 	want := loadManifest(t).Members[0]
 	quiet := slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -420,10 +421,110 @@ func TestUpgradeInterruptedMoveNeverConvertsToOlderState(t *testing.T) {
 		if err := os.RemoveAll(blocker); err != nil {
 			t.Fatal(err)
 		}
-		if err := upgradeLegacy(dir, quiet); err == nil {
-			t.Fatal("retry converted a log whose snapshot had already moved")
+		if err := upgradeLegacy(dir, quiet); err != nil {
+			t.Fatalf("retry after the snapshot moved: %v", err)
+		}
+		snap, err := quasar.ReadSnapshotFile(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if snap.LastHeight != want.Height || hex.EncodeToString(snap.StateHash[:]) != want.Hash {
+			t.Fatalf("retry holds height %d hash %x, the old engine held %d %s", snap.LastHeight, snap.StateHash, want.Height, want.Hash)
+		}
+		if left, _ := filepath.Glob(filepath.Join(dir, legacyWALName+"*")); len(left) != 0 {
+			t.Fatalf("logs left beside the new snapshot: %v", left)
 		}
 	})
+}
+
+// moveLogsBack puts the logs of a finished upgrade next to the new snapshot
+// again, the way a crash after the snapshot moved and before the logs did leaves
+// them. keep is how many of the first logs stay in legacy/.
+func moveLogsBack(t *testing.T, dir string, keep int) {
+	t.Helper()
+	wals, _ := filepath.Glob(filepath.Join(dir, legacyDirName, legacyWALName+".*"))
+	if len(wals) <= keep {
+		t.Fatalf("fixture has %d logs, cannot leave %d in legacy/", len(wals), keep)
+	}
+	for _, p := range wals[keep:] {
+		if err := os.Rename(p, filepath.Join(dir, filepath.Base(p))); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// A crash after the legacy snapshot moved and before the logs did leaves the
+// verified new snapshot in place. The retry checks it against the old files and
+// finishes the moves; it neither deletes the snapshot nor refuses to start.
+func TestUpgradeResumesAfterSnapshotMove(t *testing.T) {
+	quiet := slog.New(slog.NewTextHandler(io.Discard, nil))
+	for _, keep := range []int{0, 1} {
+		member := 1
+		want := loadManifest(t).Members[member]
+		dir := t.TempDir()
+		copyDir(t, filepath.Join(fixtureDir, fmt.Sprintf("member-%d", member)), dir)
+		if err := upgradeLegacy(dir, quiet); err != nil {
+			t.Fatal(err)
+		}
+		moveLogsBack(t, dir, keep)
+		if err := upgradeLegacy(dir, quiet); err != nil {
+			t.Fatalf("retry with %d logs already moved: %v", keep, err)
+		}
+		snap, err := quasar.ReadSnapshotFile(dir)
+		if err != nil {
+			t.Fatalf("retry with %d logs already moved lost the new snapshot: %v", keep, err)
+		}
+		if snap.LastHeight != want.Height || hex.EncodeToString(snap.StateHash[:]) != want.Hash {
+			t.Fatalf("retry with %d logs already moved holds height %d hash %x, the old engine held %d %s", keep, snap.LastHeight, snap.StateHash, want.Height, want.Hash)
+		}
+		if left, _ := filepath.Glob(filepath.Join(dir, legacyWALName+"*")); len(left) != 0 {
+			t.Fatalf("logs left beside the new snapshot: %v", left)
+		}
+		if err := upgradeLegacy(dir, quiet); err != nil {
+			t.Fatalf("run after the resume: %v", err)
+		}
+	}
+}
+
+// The retry finishes the moves only when the new snapshot is exactly the state
+// the old files hold. A missing or different one stops it with every old file in
+// place.
+func TestUpgradeResumeRefusesASnapshotThatIsNotTheOldState(t *testing.T) {
+	quiet := slog.New(slog.NewTextHandler(io.Discard, nil))
+	for name, spoil := range map[string]func(t *testing.T, dir string){
+		"missing": func(t *testing.T, dir string) {
+			if err := os.Remove(filepath.Join(dir, "quasar.snap")); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"older state": func(t *testing.T, dir string) {
+			snap, err := quasar.ReadSnapshotFile(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			snap.LastHeight--
+			if err := quasar.WriteSnapshotFile(dir, *snap); err != nil {
+				t.Fatal(err)
+			}
+		},
+	} {
+		dir := t.TempDir()
+		copyDir(t, filepath.Join(fixtureDir, "member-1"), dir)
+		if err := upgradeLegacy(dir, quiet); err != nil {
+			t.Fatal(err)
+		}
+		moveLogsBack(t, dir, 0)
+		spoil(t, dir)
+		if err := upgradeLegacy(dir, quiet); err == nil {
+			t.Fatalf("%s: the retry finished against a snapshot that is not the old state", name)
+		}
+		if _, err := os.Stat(filepath.Join(dir, legacyDirName, legacySnapName)); err != nil {
+			t.Fatalf("%s: the old snapshot left legacy/: %v", name, err)
+		}
+		if logs, _ := filepath.Glob(filepath.Join(dir, legacyWALName+".*")); len(logs) == 0 {
+			t.Fatalf("%s: the retry moved logs it could not vouch for", name)
+		}
+	}
 }
 
 func legacyFrame(t *testing.T, ent legacyEntry) []byte {

@@ -56,7 +56,13 @@ type legacyEntry struct {
 // old files into legacy/. The old files are never deleted, and any failure
 // leaves them where they were, so the upgrade is safe to retry and the node
 // refuses to start rather than begin from an empty tree.
+//
+// A crash after the snapshot moved to legacy/ and before every log did leaves
+// the verified new snapshot in place, the old snapshot in legacy/ and the
+// remaining logs here. The retry replays the old files from both places, checks
+// that the new snapshot on disk is exactly their state, and finishes the moves.
 func upgradeLegacy(dir string, logger *slog.Logger) error {
+	legacyDir := filepath.Join(dir, legacyDirName)
 	snapPath, walPaths, err := legacyFiles(dir)
 	if err != nil {
 		return err
@@ -67,18 +73,35 @@ func upgradeLegacy(dir string, logger *slog.Logger) error {
 	if logger == nil {
 		logger = slog.Default()
 	}
-
-	// A previous attempt that died part-way left new-format files next to the
-	// old ones; the old ones are the truth, so start the new ones afresh.
-	des, err := os.ReadDir(dir)
-	if err != nil {
-		return err
-	}
-	for _, de := range des {
-		n := de.Name()
-		if !de.IsDir() && (strings.HasPrefix(n, "quasar.snap") || strings.HasPrefix(n, "quasar.state") || strings.HasPrefix(n, "quasar.wal.")) {
-			if err := os.Remove(filepath.Join(dir, n)); err != nil {
+	replay := walPaths
+	resumed := false
+	if snapPath == "" {
+		moved, _, err := legacyFiles(legacyDir)
+		if err != nil {
+			return err
+		}
+		if moved != "" {
+			resumed = true
+			if snapPath, replay, err = legacyFiles(dir, legacyDir); err != nil {
 				return err
+			}
+		}
+	}
+
+	// A previous attempt that died before the snapshot moved left new-format
+	// files next to the old ones; the old ones are the truth, so start the new
+	// ones afresh.
+	if !resumed {
+		des, err := os.ReadDir(dir)
+		if err != nil {
+			return err
+		}
+		for _, de := range des {
+			n := de.Name()
+			if !de.IsDir() && (strings.HasPrefix(n, "quasar.snap") || strings.HasPrefix(n, "quasar.state") || strings.HasPrefix(n, "quasar.wal.")) {
+				if err := os.Remove(filepath.Join(dir, n)); err != nil {
+					return err
+				}
 			}
 		}
 	}
@@ -96,7 +119,7 @@ func upgradeLegacy(dir string, logger *slog.Logger) error {
 		height, lastHash = snap.LastHeight, snap.LastHash
 	}
 	var lastStateHash [32]byte
-	for _, p := range walPaths {
+	for _, p := range replay {
 		ents, err := readLegacyWAL(p)
 		if err != nil {
 			return err
@@ -130,12 +153,17 @@ func upgradeLegacy(dir string, logger *slog.Logger) error {
 		return err
 	}
 	meta := quasar.SnapshotMeta{LastHeight: height, LastEpoch: lastEpoch, LastHash: lastHash, StateHash: sh, Data: data}
-	if err := quasar.WriteSnapshotFile(dir, meta); err != nil {
-		return err
+	if !resumed {
+		if err := quasar.WriteSnapshotFile(dir, meta); err != nil {
+			return err
+		}
 	}
 	back, err := quasar.ReadSnapshotFile(dir)
 	if err != nil {
 		return err
+	}
+	if back == nil {
+		return errors.New("keeper: the upgraded snapshot is missing; the old files are intact")
 	}
 	check := NewTree()
 	restored, err := UnmarshalSnapshotJSON(back.Data)
@@ -147,7 +175,7 @@ func upgradeLegacy(dir string, logger *slog.Logger) error {
 		return errors.New("keeper: upgraded snapshot does not read back as the legacy state")
 	}
 
-	if err := os.MkdirAll(filepath.Join(dir, legacyDirName), 0o750); err != nil {
+	if err := os.MkdirAll(legacyDir, 0o750); err != nil {
 		return err
 	}
 	// The snapshot moves first and is on disk before any log moves: a crash
@@ -156,11 +184,10 @@ func upgradeLegacy(dir string, logger *slog.Logger) error {
 	// convert to an older state. The order holds across a crash only if the
 	// snapshot's move reaches the disk first, so it is synced, not left to the
 	// file system's journal.
-	legacyDir := filepath.Join(dir, legacyDirName)
 	moveLegacy := func(p string) error {
 		return os.Rename(p, filepath.Join(legacyDir, filepath.Base(p)))
 	}
-	if snapPath != "" {
+	if snapPath != "" && !resumed {
 		if err := moveLegacy(snapPath); err != nil {
 			return err
 		}
@@ -176,7 +203,7 @@ func upgradeLegacy(dir string, logger *slog.Logger) error {
 	if err := syncDirs(legacyDir, dir); err != nil {
 		return err
 	}
-	logger.Info("keeper upgraded legacy data directory", "dir", dir, "height", height, "znodes", len(snap.Nodes))
+	logger.Info("keeper upgraded legacy data directory", "dir", dir, "height", height, "znodes", len(snap.Nodes), "resumed", resumed)
 	return nil
 }
 
@@ -198,33 +225,35 @@ func syncDirs(dirs ...string) error {
 	return nil
 }
 
-// legacyFiles lists the v1.2.4 snapshot and WAL files of dir, WAL in replay order.
-func legacyFiles(dir string) (snap string, wals []string, err error) {
-	des, err := os.ReadDir(dir)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return "", nil, nil
-		}
-		return "", nil, err
-	}
+// legacyFiles lists the v1.2.4 snapshot and WAL files of dirs, WAL in replay order.
+func legacyFiles(dirs ...string) (snap string, wals []string, err error) {
 	type seg struct {
 		seq  uint64
 		path string
 	}
 	var segs []seg
-	for _, de := range des {
-		if de.IsDir() {
-			continue
+	for _, dir := range dirs {
+		des, err := os.ReadDir(dir)
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			return "", nil, err
 		}
-		n := de.Name()
-		switch {
-		case n == legacySnapName:
-			snap = filepath.Join(dir, n)
-		case n == legacyWALName:
-			segs = append(segs, seg{0, filepath.Join(dir, n)})
-		case strings.HasPrefix(n, legacyWALName+"."):
-			if seq, perr := strconv.ParseUint(strings.TrimPrefix(n, legacyWALName+"."), 10, 64); perr == nil && seq > 0 {
-				segs = append(segs, seg{seq, filepath.Join(dir, n)})
+		for _, de := range des {
+			if de.IsDir() {
+				continue
+			}
+			n := de.Name()
+			switch {
+			case n == legacySnapName:
+				snap = filepath.Join(dir, n)
+			case n == legacyWALName:
+				segs = append(segs, seg{0, filepath.Join(dir, n)})
+			case strings.HasPrefix(n, legacyWALName+"."):
+				if seq, perr := strconv.ParseUint(strings.TrimPrefix(n, legacyWALName+"."), 10, 64); perr == nil && seq > 0 {
+					segs = append(segs, seg{seq, filepath.Join(dir, n)})
+				}
 			}
 		}
 	}
