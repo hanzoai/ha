@@ -389,13 +389,13 @@ type ZAPClientConfig struct {
 // ZAPClient multiplexes pipelined ApplyBatch, ReadLinearizable, and push
 // WatchStream traffic over ONE persistent Pure-PQ mTLS 1.3 ZAP connection.
 type ZAPClient struct {
-	zapNode  *zap.Node
-	peerID   string
-	nextReq  atomic.Uint64
-	pendMu   sync.Mutex
-	pending  map[uint64]chan ClientApplyResponse
-	watchCh  chan WatchEvent
-	closed   atomic.Bool
+	zapNode *zap.Node
+	peerID  string
+	nextReq atomic.Uint64
+	pendMu  sync.Mutex
+	pending map[uint64]chan ClientApplyResponse
+	watchCh chan WatchEvent
+	closed  atomic.Bool
 }
 
 // DialZAPClient establishes a persistent Pure-PQ mTLS 1.3 ZAP connection to

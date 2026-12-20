@@ -473,7 +473,6 @@ func TestDynamicProvider_ElectorExpiredYieldFailsClosed(t *testing.T) {
 	}
 }
 
-
 type flakyReadStore struct {
 	inner lease.Store
 	err   error

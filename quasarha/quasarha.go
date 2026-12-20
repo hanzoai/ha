@@ -210,12 +210,12 @@ func DeriveValidatorID(nodeID string) [32]byte {
 	return sha256.Sum256([]byte("hanzo/ha/quasar/voter/v1:" + nodeID))
 }
 
-func (v *LocalVoter) NodeID() string               { return v.nodeID }
-func (v *LocalVoter) FaultDomain() string          { return v.faultDomain }
-func (v *LocalVoter) ValidatorID() [32]byte        { return v.validatorID }
-func (v *LocalVoter) PublicKey() []byte            { return append([]byte(nil), v.pubBytes...) }
-func (v *LocalVoter) Weight() uint64               { return v.weight }
-func (v *LocalVoter) KeyVersion() uint32           { return v.keyVersion }
+func (v *LocalVoter) NodeID() string                { return v.nodeID }
+func (v *LocalVoter) FaultDomain() string           { return v.faultDomain }
+func (v *LocalVoter) ValidatorID() [32]byte         { return v.validatorID }
+func (v *LocalVoter) PublicKey() []byte             { return append([]byte(nil), v.pubBytes...) }
+func (v *LocalVoter) Weight() uint64                { return v.weight }
+func (v *LocalVoter) KeyVersion() uint32            { return v.keyVersion }
 func (v *LocalVoter) Scheme() quasar.QuorumSchemeID { return quasar.QuorumSchemeMLDSA65 }
 
 // SetOnline toggles whether this voter participates in signing (for partition tests).

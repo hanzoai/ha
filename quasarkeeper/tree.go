@@ -49,11 +49,11 @@ func (n *ZNode) clone() *ZNode {
 
 // SessionRecord stores deterministic consensus state for one active client session.
 type SessionRecord struct {
-	ID         int64               `json:"id"`
-	TimeoutMs  int32               `json:"timeout_ms"`
+	ID         int64                `json:"id"`
+	TimeoutMs  int32                `json:"timeout_ms"`
 	Password   [PasswordLength]byte `json:"password"`
-	CreatedMs  int64               `json:"created_ms"`
-	Ephemerals map[string]struct{} `json:"-"`
+	CreatedMs  int64                `json:"created_ms"`
+	Ephemerals map[string]struct{}  `json:"-"`
 }
 
 // MutationKind identifies a replicated state machine operation committed via Quasar.

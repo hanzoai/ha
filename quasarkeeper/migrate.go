@@ -182,11 +182,11 @@ func ExportSubtree(ctx context.Context, addr, rootPath string, workers int) ([]Z
 	start := time.Now()
 
 	var (
-		qMu     sync.Mutex
-		qCond   = sync.NewCond(&qMu)
-		queue   = []string{rootClean}
+		qMu      sync.Mutex
+		qCond    = sync.NewCond(&qMu)
+		queue    = []string{rootClean}
 		inFlight int
-		aborted bool
+		aborted  bool
 		firstErr error
 
 		resMu      sync.Mutex

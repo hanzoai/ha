@@ -47,12 +47,12 @@ type simPGNode struct {
 // simPGCluster enforces the strict single-writable-primary invariant across all
 // nodes under concurrent failover, partition, host loss, and failback tests.
 type simPGCluster struct {
-	mu                 sync.Mutex
-	nodes              map[string]*simPGNode
-	dualPrimaryEvents  int
-	promoteCalls       []string
-	rejoinCalls        []string
-	failOnDualPrimary  bool
+	mu                sync.Mutex
+	nodes             map[string]*simPGNode
+	dualPrimaryEvents int
+	promoteCalls      []string
+	rejoinCalls       []string
+	failOnDualPrimary bool
 }
 
 func newSimPGCluster(members []ha.Member) *simPGCluster {
@@ -303,12 +303,12 @@ type partitionableVoter struct {
 	reachable *atomic.Bool
 }
 
-func (v *partitionableVoter) NodeID() string               { return v.inner.NodeID() }
-func (v *partitionableVoter) FaultDomain() string          { return v.inner.FaultDomain() }
-func (v *partitionableVoter) ValidatorID() [32]byte        { return v.inner.ValidatorID() }
-func (v *partitionableVoter) PublicKey() []byte            { return v.inner.PublicKey() }
-func (v *partitionableVoter) Weight() uint64               { return v.inner.Weight() }
-func (v *partitionableVoter) KeyVersion() uint32           { return v.inner.KeyVersion() }
+func (v *partitionableVoter) NodeID() string                { return v.inner.NodeID() }
+func (v *partitionableVoter) FaultDomain() string           { return v.inner.FaultDomain() }
+func (v *partitionableVoter) ValidatorID() [32]byte         { return v.inner.ValidatorID() }
+func (v *partitionableVoter) PublicKey() []byte             { return v.inner.PublicKey() }
+func (v *partitionableVoter) Weight() uint64                { return v.inner.Weight() }
+func (v *partitionableVoter) KeyVersion() uint32            { return v.inner.KeyVersion() }
 func (v *partitionableVoter) Scheme() quasar.QuorumSchemeID { return v.inner.Scheme() }
 func (v *partitionableVoter) Sign(ctx context.Context, message, fipsCtx []byte) ([]byte, error) {
 	if !v.reachable.Load() {
@@ -533,10 +533,10 @@ func TestQuasarPGFailover_NetworkPartitionZeroDualWritablePrimaries(t *testing.T
 // stonithHostLossFencer simulates out-of-band power/network fencing when a
 // primary host suffers total host loss and SQL connections cannot reach it.
 type stonithHostLossFencer struct {
-	sqlFencer       adapters.SQLFencer
-	cluster         *simPGCluster
-	allowOutOfBand  bool
-	now             func() time.Time
+	sqlFencer      adapters.SQLFencer
+	cluster        *simPGCluster
+	allowOutOfBand bool
+	now            func() time.Time
 }
 
 func (f *stonithHostLossFencer) Fence(ctx context.Context, nodeID string) (adapters.FencingProof, error) {

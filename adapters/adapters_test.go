@@ -469,7 +469,7 @@ func TestSQLMutationRejectsStaleLeaseAfterRestartAndUnavailableStore(t *testing.
 		t.Fatal("checkpoint used as lease grant")
 	}
 	extended := current
-	extended.ExpiresAt = now.Add(2*time.Minute)
+	extended.ExpiresAt = now.Add(2 * time.Minute)
 	if coord.CheckMutation(extended) == nil {
 		t.Fatal("caller extended authoritative expiry")
 	}
@@ -507,15 +507,21 @@ func (r fakeFenceRow) Scan(dest ...any) error {
 }
 
 type fakeFenceDB struct {
-	mu              sync.Mutex
-	fences          map[string]struct{ epoch uint64; owner string }
+	mu     sync.Mutex
+	fences map[string]struct {
+		epoch uint64
+		owner string
+	}
 	lastFencedApp   string
 	terminatedCount int
 }
 
 func newFakeFenceDB() *fakeFenceDB {
 	return &fakeFenceDB{
-		fences:          make(map[string]struct{ epoch uint64; owner string }),
+		fences: make(map[string]struct {
+			epoch uint64
+			owner string
+		}),
 		terminatedCount: 3,
 	}
 }
@@ -537,7 +543,10 @@ func (db *fakeFenceDB) QueryRowContext(_ context.Context, query string, args ...
 		if exists && cur.epoch >= epoch {
 			return fakeFenceRow{err: sql.ErrNoRows}
 		}
-		db.fences[svc] = struct{ epoch uint64; owner string }{epoch: epoch, owner: owner}
+		db.fences[svc] = struct {
+			epoch uint64
+			owner string
+		}{epoch: epoch, owner: owner}
 		return fakeFenceRow{vals: []any{epoch, owner}}
 	case AssertFenceEpochSQL():
 		svc := args[0].(string)
@@ -657,7 +666,10 @@ func TestSQLMutationBoundaryEpochFencing(t *testing.T) {
 	}
 
 	// Simulate DB already advanced ahead of lease store (e.g. out-of-band promotion to epoch 3).
-	db.fences[service] = struct{ epoch uint64; owner string }{epoch: 3, owner: "van"}
+	db.fences[service] = struct {
+		epoch uint64
+		owner string
+	}{epoch: 3, owner: "van"}
 	if err := coord.EnforceMutationFence(ctx, db, service, l2); !errors.Is(err, ha.ErrStaleRound) {
 		t.Fatalf("expected ErrStaleRound when lease epoch 2 < DB fence epoch 3, got %v", err)
 	}

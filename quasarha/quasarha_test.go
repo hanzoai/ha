@@ -368,4 +368,3 @@ func TestVerifyLeaseCertRejectsEveryTamperVector(t *testing.T) {
 		}
 	})
 }
-
