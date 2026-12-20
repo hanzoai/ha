@@ -150,22 +150,51 @@ func upgradeLegacy(dir string, logger *slog.Logger) error {
 	if err := os.MkdirAll(filepath.Join(dir, legacyDirName), 0o750); err != nil {
 		return err
 	}
-	// The snapshot moves first: a crash between the moves leaves a log with no
-	// snapshot under it, which the next attempt refuses, instead of a snapshot
-	// with no log tail, which it would convert to an older state.
-	for _, p := range append([]string{snapPath}, walPaths...) {
-		if p == "" {
-			continue
+	// The snapshot moves first and is on disk before any log moves: a crash
+	// between the moves leaves a log with no snapshot under it, which the next
+	// attempt refuses, instead of a snapshot with no log tail, which it would
+	// convert to an older state. The order holds across a crash only if the
+	// snapshot's move reaches the disk first, so it is synced, not left to the
+	// file system's journal.
+	legacyDir := filepath.Join(dir, legacyDirName)
+	moveLegacy := func(p string) error {
+		return os.Rename(p, filepath.Join(legacyDir, filepath.Base(p)))
+	}
+	if snapPath != "" {
+		if err := moveLegacy(snapPath); err != nil {
+			return err
 		}
-		if err := os.Rename(p, filepath.Join(dir, legacyDirName, filepath.Base(p))); err != nil {
+		if err := syncDirs(legacyDir, dir); err != nil {
 			return err
 		}
 	}
-	if d, err := os.Open(dir); err == nil {
-		_ = d.Sync()
-		_ = d.Close()
+	for _, p := range walPaths {
+		if err := moveLegacy(p); err != nil {
+			return err
+		}
+	}
+	if err := syncDirs(legacyDir, dir); err != nil {
+		return err
 	}
 	logger.Info("quasarkeeper upgraded legacy data directory", "dir", dir, "height", height, "znodes", len(snap.Nodes))
+	return nil
+}
+
+// syncDirs makes the entries of each directory durable, in order.
+func syncDirs(dirs ...string) error {
+	for _, d := range dirs {
+		f, err := os.Open(d)
+		if err != nil {
+			return err
+		}
+		err = f.Sync()
+		if cerr := f.Close(); err == nil {
+			err = cerr
+		}
+		if err != nil {
+			return fmt.Errorf("quasarkeeper: sync %s: %w", d, err)
+		}
+	}
 	return nil
 }
 
