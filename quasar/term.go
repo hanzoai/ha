@@ -52,6 +52,10 @@ func (e *Quasar) halted() bool { return e.haltedFlag.Load() }
 
 // setTerm persists (epoch, votedFor) and then installs it. promiseMu must be
 // held, mu must not.
+//
+// A node leads only the epoch it won in tryElect, under the vote it cast for
+// itself there. Any change of that pair ends the leadership, so leaderID names
+// this node only while it holds the epoch it won.
 func (e *Quasar) setTerm(epoch uint64, votedFor string) error {
 	if e.wal != nil {
 		defer e.noteSlowSync("vote", time.Now())
@@ -63,6 +67,9 @@ func (e *Quasar) setTerm(epoch uint64, votedFor string) error {
 	e.mu.Lock()
 	e.epoch = epoch
 	e.votedFor = votedFor
+	if e.leaderID == e.cfg.NodeID && len(e.valOrder) > 1 {
+		e.leaderID = ""
+	}
 	e.mu.Unlock()
 	return nil
 }

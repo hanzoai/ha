@@ -856,9 +856,11 @@ func (e *Quasar) SubmitBatch(ctx context.Context, payloads [][]byte) ([]Result, 
 			if errors.Is(err, ErrOutcomeUnknown) || errors.Is(err, ErrHalted) {
 				return nil, err
 			}
-			if newLeader != "" && newLeader != lid {
+			if newLeader != "" && newLeader != lid && newLeader != e.cfg.NodeID {
 				e.mu.Lock()
-				e.leaderID = newLeader
+				if e.leaderID == lid {
+					e.leaderID = newLeader
+				}
 				e.mu.Unlock()
 			}
 		}
@@ -2330,22 +2332,17 @@ func (e *Quasar) EnsureLinearizableRead(ctx context.Context) error {
 		return ErrQuorumLost
 	}
 	if !ri.OK {
-		if ri.LeaderID == "" || ri.LeaderID == lid {
+		// A hint names the leader a peer follows. It never makes this node its
+		// own leader: only winning an election does.
+		if ri.LeaderID == "" || ri.LeaderID == lid || ri.LeaderID == e.cfg.NodeID {
 			return ErrQuorumLost
 		}
 		e.mu.Lock()
-		e.leaderID = ri.LeaderID
+		if e.leaderID == lid {
+			e.leaderID = ri.LeaderID
+		}
 		e.mu.Unlock()
 		lid = ri.LeaderID
-		if lid == e.cfg.NodeID {
-			e.mu.RLock()
-			healthy := e.healthyLocked() && !e.inheritedLocked()
-			e.mu.RUnlock()
-			if !healthy {
-				return ErrQuorumLost
-			}
-			return nil
-		}
 		rctx2, rcancel2 := context.WithTimeout(ctx, 1500*time.Millisecond)
 		rawRI2, err2 := e.callPeerBin(rctx2, lid, ZAPOpReadIndex, []byte{1})
 		rcancel2()

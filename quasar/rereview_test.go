@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -447,5 +448,110 @@ func TestForcedResyncRefusesPeerBelowOwnHeight(t *testing.T) {
 	}
 	if f.halted() {
 		t.Fatal("refusing a snapshot halted the member")
+	}
+}
+
+// A peer's answer to a read or a forwarded write names the leader that peer
+// follows, and that can be the asking node: a candidate that lost the leader's
+// epoch, whose one voter still follows it. The answer never makes a node its own
+// leader; only winning an election does. A node that took it for one would
+// heartbeat the epoch it lost, and the equal-epoch rule would move every voter.
+func TestHintNeverMakesAMemberItsOwnLeader(t *testing.T) {
+	r := newRig(t, 5)
+	r.startAll()
+	w := r.leader(15 * time.Second)
+	wi := r.index(w)
+	r.put("base", 10*time.Second)
+	r.converge(10 * time.Second)
+
+	xi, li := (wi+1)%5, (wi+2)%5
+	x, l := r.ms[xi].eng, r.ms[li].eng
+	xid, lid := x.cfg.NodeID, l.cfg.NodeID
+	stage := func() {
+		// X lost the epoch W won; L is X's only voter and still follows it; X
+		// still names L, its previous leader, when its call starts.
+		l.mu.Lock()
+		l.votedFor, l.leaderID, l.lastLeaderPing = xid, xid, time.Now()
+		l.mu.Unlock()
+		x.mu.Lock()
+		x.votedFor, x.leaderID = xid, lid
+		x.mu.Unlock()
+	}
+	t.Run("read", func(t *testing.T) {
+		for try := 0; try < 40; try++ {
+			stage()
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			_ = x.EnsureLinearizableRead(ctx)
+			cancel()
+			if x.Status().LeaderID == xid {
+				t.Fatalf("a read hint made %s its own leader (try %d)", xid, try)
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	})
+	t.Run("forward", func(t *testing.T) {
+		for try := 0; try < 40; try++ {
+			stage()
+			ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+			_, _ = x.Submit(ctx, encodeKVPayload("fwd", []byte("1")))
+			cancel()
+			if x.Status().LeaderID == xid {
+				t.Fatalf("a forward hint made %s its own leader (try %d)", xid, try)
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	})
+
+	end := time.Now().Add(3 * time.Second)
+	for time.Now().Before(end) {
+		ws, xs := w.Status(), x.Status()
+		if ws.IsLeader && xs.IsLeader && ws.Epoch == xs.Epoch {
+			t.Fatalf("%s and %s both lead epoch %d", w.cfg.NodeID, xid, ws.Epoch)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	for i := 0; i < 20; i++ {
+		k := fmt.Sprintf("k%d", i)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_, err := w.Submit(ctx, encodeKVPayload(k, []byte("1")))
+		cancel()
+		if err != nil {
+			continue
+		}
+		ctx, cancel = context.WithTimeout(context.Background(), time.Second)
+		rerr := x.EnsureLinearizableRead(ctx)
+		cancel()
+		if _, has := r.ms[xi].sm.Get(k); rerr == nil && !has {
+			t.Fatalf("a linearizable read on %s missed %s, which %s acknowledged", xid, k, w.cfg.NodeID)
+		}
+	}
+}
+
+// Leadership belongs to the (epoch, vote) the node won. Whatever moves either,
+// a higher epoch learned from an entry or a snapshot included, ends it, so a
+// node never heartbeats an epoch it did not win.
+func TestLeadershipEndsWhenTheTermMoves(t *testing.T) {
+	r := newRig(t, 3)
+	r.startAll()
+	lead := r.leader(10 * time.Second)
+	for name, move := range map[string]func(epoch uint64) error{
+		"higher epoch, no vote": func(ep uint64) error { return lead.setTerm(ep+1, "") },
+		"same epoch, other vote": func(ep uint64) error {
+			return lead.setTerm(ep, r.ms[(r.index(lead)+1)%3].id)
+		},
+	} {
+		if !lead.Status().IsLeader {
+			lead = r.leader(10 * time.Second)
+		}
+		ep := lead.Status().Epoch
+		lead.promiseMu.Lock()
+		err := move(ep)
+		lead.promiseMu.Unlock()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st := lead.Status(); st.IsLeader {
+			t.Fatalf("%s: node still leads after its term moved (epoch %d)", name, st.Epoch)
+		}
 	}
 }
