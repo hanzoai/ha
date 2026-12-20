@@ -3,7 +3,7 @@
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 
-package quasarkeeper
+package keeper
 
 import (
 	"bytes"
@@ -94,7 +94,7 @@ type WatchTrigger struct {
 
 // TreeSnapshot is a deterministic, portable snapshot of the full Keeper znode tree
 // and active sessions. Used for WAL compaction, peer catch-up, and zero-downtime
-// znode migration from live ClickHouse Keeper into Quasar Keeper.
+// znode migration from live ClickHouse Keeper into Quasar.
 type TreeSnapshot struct {
 	Zxid       int64           `json:"zxid"`
 	LastHeight uint64          `json:"last_height"`

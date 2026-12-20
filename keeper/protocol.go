@@ -3,10 +3,10 @@
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 
-// Package quasarkeeper implements a native Go ZooKeeper / ClickHouse Keeper
+// Package keeper implements a native Go ZooKeeper / ClickHouse Keeper
 // wire-protocol server backed directly by Lux Quasar post-quantum consensus
 // (BLS-12-381 + FIPS 204 ML-DSA-65 over Pure-PQ mTLS ZAP) with zero Raft.
-package quasarkeeper
+package keeper
 
 import (
 	"bytes"
@@ -280,7 +280,7 @@ func (r *wireReader) readBytes() ([]byte, error) {
 		return nil, nil
 	}
 	if n < 0 || n > MaxFrameSize || r.remaining() < int(n) {
-		return nil, fmt.Errorf("quasarkeeper: invalid byte slice length %d (rem=%d)", n, r.remaining())
+		return nil, fmt.Errorf("keeper: invalid byte slice length %d (rem=%d)", n, r.remaining())
 	}
 	out := make([]byte, n)
 	copy(out, r.buf[r.pos:r.pos+int(n)])
@@ -305,7 +305,7 @@ func (r *wireReader) readStrings() ([]string, error) {
 		return nil, nil
 	}
 	if n > 1<<20 {
-		return nil, fmt.Errorf("quasarkeeper: string vector too large: %d", n)
+		return nil, fmt.Errorf("keeper: string vector too large: %d", n)
 	}
 	out := make([]string, n)
 	for i := int32(0); i < n; i++ {
@@ -327,7 +327,7 @@ func (r *wireReader) readACLs() ([]ACL, error) {
 		return nil, nil
 	}
 	if n > 1024 {
-		return nil, fmt.Errorf("quasarkeeper: too many ACLs: %d", n)
+		return nil, fmt.Errorf("keeper: too many ACLs: %d", n)
 	}
 	acls := make([]ACL, n)
 	for i := int32(0); i < n; i++ {
@@ -468,7 +468,7 @@ func (w *wireWriter) framed() []byte {
 func decodeHandshake(firstLen int32, r io.Reader) (HandshakeRequest, error) {
 	var req HandshakeRequest
 	if firstLen < ClientHandshakeLen || firstLen > 256 {
-		return req, fmt.Errorf("quasarkeeper: invalid handshake length %d", firstLen)
+		return req, fmt.Errorf("keeper: invalid handshake length %d", firstLen)
 	}
 	// Read protocolVersion first to determine exact extra bytes for v11/v12.
 	var verBuf [4]byte
@@ -489,7 +489,7 @@ func decodeHandshake(firstLen int32, r io.Reader) (HandshakeRequest, error) {
 		req.SupportsTracing = true
 		extra = 2 // bool use_xid_64, bool use_compression
 	default:
-		return req, fmt.Errorf("quasarkeeper: unsupported handshake protocol version %d", req.ProtocolVersion)
+		return req, fmt.Errorf("keeper: unsupported handshake protocol version %d", req.ProtocolVersion)
 	}
 
 	remLen := int(firstLen) - 4 + extra
@@ -629,7 +629,7 @@ func readFrame(r io.Reader) ([]byte, error) {
 	}
 	n := int32(binary.BigEndian.Uint32(lenBuf[:]))
 	if n < 0 || n > MaxFrameSize {
-		return nil, fmt.Errorf("quasarkeeper: invalid frame length %d", n)
+		return nil, fmt.Errorf("keeper: invalid frame length %d", n)
 	}
 	buf := make([]byte, n)
 	if _, err := io.ReadFull(r, buf); err != nil {
@@ -872,7 +872,7 @@ func decodeRequestBody(req *Request, wr *wireReader) error {
 			req.SubRequests = append(req.SubRequests, sub)
 		}
 	default:
-		return fmt.Errorf("quasarkeeper: unsupported op %d", req.Op)
+		return fmt.Errorf("keeper: unsupported op %d", req.Op)
 	}
 }
 
@@ -964,4 +964,4 @@ func encodeWatchNotification(n WatchNotification, useXID64 bool) []byte {
 // ErrUnsupportedCompression is returned internally when a client asks for LZ4
 // wire compression so the server rejects with ProtoVersionReject (42) and
 // ClickHouse automatically retries uncompressed.
-var ErrUnsupportedCompression = errors.New("quasarkeeper: wire compression disabled")
+var ErrUnsupportedCompression = errors.New("keeper: wire compression disabled")

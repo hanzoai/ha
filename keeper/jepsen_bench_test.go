@@ -3,7 +3,7 @@
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 
-package quasarkeeper
+package keeper
 
 import (
 	"bytes"
@@ -20,7 +20,7 @@ import (
 )
 
 // TestJepsenLinearizabilityAndLeaderKillFailover exercises a 3-node Pure-PQ
-// Quasar Keeper cluster under concurrent multi-client Create/Set/Multi/ephemeral/
+// Quasar cluster under concurrent multi-client Create/Set/Multi/ephemeral/
 // session-expiry workload, kills the active leader mid-flight, verifies:
 //  1. Strict linearizability: every acknowledged monotonic register write is
 //     immediately visible on all subsequent reads from ANY surviving node (never
@@ -55,8 +55,8 @@ func TestJepsenLinearizabilityAndLeaderKillFailover(t *testing.T) {
 	)
 	checkHandler := &countingErrorHandler{
 		onRecord: func(msg string) {
-			if msg == "quasarkeeper heartbeat state hash mismatch; triggering fail-closed snapshot resync" ||
-				msg == "quasarkeeper state hash divergence detected on apply; triggering fail-closed resync" {
+			if msg == "quasar node heartbeat state hash mismatch; triggering fail-closed snapshot resync" ||
+				msg == "quasar node state hash divergence detected on apply; triggering fail-closed resync" {
 				logMu.Lock()
 				mismatchCount++
 				logMu.Unlock()

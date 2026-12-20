@@ -3,7 +3,7 @@
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 
-package quasarkeeper
+package keeper
 
 import (
 	"bufio"
@@ -112,7 +112,7 @@ func upgradeLegacy(dir string, logger *slog.Logger) error {
 				continue
 			}
 			if ent.Height != height+1 {
-				return fmt.Errorf("quasarkeeper: legacy wal %s jumps from height %d to %d", p, height, ent.Height)
+				return fmt.Errorf("keeper: legacy wal %s jumps from height %d to %d", p, height, ent.Height)
 			}
 			tree.Apply(ent.Zxid, ent.TimestampMs, ent.Mutation)
 			height, lastHash, lastEpoch, lastStateHash = ent.Height, ent.Cert.ValueHash, ent.Epoch, ent.StateHash
@@ -120,7 +120,7 @@ func upgradeLegacy(dir string, logger *slog.Logger) error {
 	}
 	want := tree.StateHash()
 	if lastStateHash != ([32]byte{}) && lastStateHash != want {
-		return fmt.Errorf("quasarkeeper: legacy state at height %d does not match the hash its log recorded", height)
+		return fmt.Errorf("keeper: legacy state at height %d does not match the hash its log recorded", height)
 	}
 
 	snap, sh := tree.captureSnapshot()
@@ -144,7 +144,7 @@ func upgradeLegacy(dir string, logger *slog.Logger) error {
 	}
 	check.ImportSnapshot(restored)
 	if back.LastHeight != height || back.LastHash != lastHash || check.StateHash() != want {
-		return errors.New("quasarkeeper: upgraded snapshot does not read back as the legacy state")
+		return errors.New("keeper: upgraded snapshot does not read back as the legacy state")
 	}
 
 	if err := os.MkdirAll(filepath.Join(dir, legacyDirName), 0o750); err != nil {
@@ -176,7 +176,7 @@ func upgradeLegacy(dir string, logger *slog.Logger) error {
 	if err := syncDirs(legacyDir, dir); err != nil {
 		return err
 	}
-	logger.Info("quasarkeeper upgraded legacy data directory", "dir", dir, "height", height, "znodes", len(snap.Nodes))
+	logger.Info("keeper upgraded legacy data directory", "dir", dir, "height", height, "znodes", len(snap.Nodes))
 	return nil
 }
 
@@ -192,7 +192,7 @@ func syncDirs(dirs ...string) error {
 			err = cerr
 		}
 		if err != nil {
-			return fmt.Errorf("quasarkeeper: sync %s: %w", d, err)
+			return fmt.Errorf("keeper: sync %s: %w", d, err)
 		}
 	}
 	return nil
@@ -246,17 +246,17 @@ func readLegacySnapshot(path string) (TreeSnapshot, error) {
 	if len(raw) >= 2 && raw[0] == 0x1f && raw[1] == 0x8b {
 		gr, err := gzip.NewReader(bytes.NewReader(raw))
 		if err != nil {
-			return TreeSnapshot{}, fmt.Errorf("quasarkeeper: gunzip legacy snapshot: %w", err)
+			return TreeSnapshot{}, fmt.Errorf("keeper: gunzip legacy snapshot: %w", err)
 		}
 		raw, err = io.ReadAll(gr)
 		_ = gr.Close()
 		if err != nil {
-			return TreeSnapshot{}, fmt.Errorf("quasarkeeper: read legacy snapshot: %w", err)
+			return TreeSnapshot{}, fmt.Errorf("keeper: read legacy snapshot: %w", err)
 		}
 	}
 	snap, err := UnmarshalSnapshotJSON(raw)
 	if err != nil {
-		return TreeSnapshot{}, fmt.Errorf("quasarkeeper: corrupt legacy snapshot: %w", err)
+		return TreeSnapshot{}, fmt.Errorf("keeper: corrupt legacy snapshot: %w", err)
 	}
 	return snap, nil
 }
@@ -286,7 +286,7 @@ func readLegacyWAL(path string) ([]legacyEntry, error) {
 		}
 		var ent legacyEntry
 		if err := json.Unmarshal(payload, &ent); err != nil {
-			return nil, fmt.Errorf("quasarkeeper: decode legacy wal %s: %w", path, err)
+			return nil, fmt.Errorf("keeper: decode legacy wal %s: %w", path, err)
 		}
 		out = append(out, ent)
 	}

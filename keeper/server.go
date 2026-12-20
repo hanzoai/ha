@@ -3,7 +3,7 @@
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 
-package quasarkeeper
+package keeper
 
 import (
 	"context"
@@ -58,7 +58,7 @@ type Server struct {
 	startedAt   time.Time
 }
 
-// NewServer constructs a Quasar Keeper Server and its underlying Quasar Engine.
+// NewServer constructs a Quasar Server and its underlying Quasar Engine.
 func NewServer(cfg ServerConfig) (*Server, error) {
 	if cfg.ClientAddr == "" {
 		cfg.ClientAddr = ":9181"
@@ -108,7 +108,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 func (s *Server) Start() error {
 	ln, err := net.Listen("tcp", s.cfg.ClientAddr)
 	if err != nil {
-		return fmt.Errorf("quasarkeeper: listen %s: %w", s.cfg.ClientAddr, err)
+		return fmt.Errorf("keeper: listen %s: %w", s.cfg.ClientAddr, err)
 	}
 	s.ln = ln
 
@@ -539,7 +539,7 @@ func (s *Server) handleFourLetterWord(conn net.Conn, cmd string) {
 		}
 	case "mntr":
 		var b strings.Builder
-		fmt.Fprintf(&b, "zk_version\thanzo-quasarkeeper-v1.0.0\n")
+		fmt.Fprintf(&b, "zk_version\thanzo-quasar-v1.0.0\n")
 		fmt.Fprintf(&b, "zk_server_state\t%s\n", role)
 		fmt.Fprintf(&b, "zk_znode_count\t%d\n", znodes)
 		fmt.Fprintf(&b, "zk_watch_count\t%d\n", watches)
@@ -559,7 +559,7 @@ func (s *Server) handleFourLetterWord(conn net.Conn, cmd string) {
 		out = b.String()
 	case "stat", "srvr":
 		out = fmt.Sprintf(
-			"Hanzo Quasar Keeper v1.0.0 (Quasar BLS-12-381+ML-DSA-65 / Pure-PQ ZAP, ZERO Raft)\n"+
+			"Hanzo Quasar v1.0.0 (Quasar BLS-12-381+ML-DSA-65 / Pure-PQ ZAP, ZERO Raft)\n"+
 				"Received: %d\nSent: %d\nConnections: %d\nOutstanding: 0\n"+
 				"Zxid: 0x%x\nMode: %s\nNode count: %d\nQuasar epoch: %d\nQuasar height: %d\n",
 			s.packetsRecv.Load(), s.packetsSent.Load(), aliveConns,
@@ -573,7 +573,7 @@ func (s *Server) handleFourLetterWord(conn net.Conn, cmd string) {
 	case "api_":
 		out = "1\n"
 	default:
-		out = fmt.Sprintf("Hanzo Quasar Keeper (%s) mode=%s zxid=0x%x\n", cmd, role, st.Zxid)
+		out = fmt.Sprintf("Hanzo Quasar (%s) mode=%s zxid=0x%x\n", cmd, role, st.Zxid)
 	}
 	_, _ = conn.Write([]byte(out))
 }

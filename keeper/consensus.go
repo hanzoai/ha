@@ -3,7 +3,7 @@
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 
-package quasarkeeper
+package keeper
 
 import (
 	"context"
@@ -38,7 +38,7 @@ var (
 	ErrClosed      = quasar.ErrClosed
 )
 
-// Type aliases projecting unified engine types onto quasarkeeper's public API.
+// Type aliases projecting unified engine types onto keeper's public API.
 type (
 	ValidatorIdentity = quasar.ValidatorIdentity
 	ValidatorKeyPair  = quasar.ValidatorKeyPair
@@ -97,7 +97,7 @@ type StatusSnapshot struct {
 }
 
 // treeStateMachine adapts ZooKeeper's deterministic Tree onto quasar.StateMachine
-// and quasar.BatchStateMachine so quasarkeeper shares ONE verified consensus core
+// and quasar.BatchStateMachine so keeper shares ONE verified consensus core
 // with Raft and Lease/Fence adaptors.
 type treeStateMachine struct {
 	tree    *Tree

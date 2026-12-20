@@ -3,7 +3,7 @@
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 
-package quasarkeeper
+package keeper
 
 import (
 	"bytes"
@@ -751,12 +751,12 @@ func TestWALPersistenceAndSnapshotRoundTrip(t *testing.T) {
 }
 
 func TestDeriveKeysAndExportImportBatchMigration(t *testing.T) {
-	seed := []byte("hanzo-quasarkeeper-deterministic-test-seed")
-	k1a, err := DeriveValidatorKeyPair(seed, "quasarkeeper-0", "127.0.0.1:9234")
+	seed := []byte("hanzo-quasar-deterministic-test-seed")
+	k1a, err := DeriveValidatorKeyPair(seed, "quasar-0", "127.0.0.1:9234")
 	if err != nil {
 		t.Fatal(err)
 	}
-	k1b, err := DeriveValidatorKeyPair(seed, "quasarkeeper-0", "127.0.0.1:9234")
+	k1b, err := DeriveValidatorKeyPair(seed, "quasar-0", "127.0.0.1:9234")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -765,7 +765,7 @@ func TestDeriveKeysAndExportImportBatchMigration(t *testing.T) {
 		t.Fatal("DeriveValidatorKeyPair is not deterministic")
 	}
 
-	// Spin up source server (simulating live ClickHouse Keeper) + 3-node Quasar Keeper target.
+	// Spin up source server (simulating live ClickHouse Keeper) + 3-node Quasar target.
 	srcServers, _, _, _ := startThreeNodePurePQCluster(t, false)
 	dstServers, _, _, _ := startThreeNodePurePQCluster(t, true)
 
@@ -810,7 +810,7 @@ func TestDeriveKeysAndExportImportBatchMigration(t *testing.T) {
 		t.Fatalf("MutImportBatch failed: %v", err)
 	}
 
-	// Spot-check all 3 Quasar Keeper nodes byte-for-byte.
+	// Spot-check all 3 Quasar nodes byte-for-byte.
 	for i, srv := range dstServers {
 		checked, err := VerifySpotChecks(srv.Addr(), exported, 20)
 		if err != nil || checked == 0 {

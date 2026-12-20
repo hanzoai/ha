@@ -25,16 +25,16 @@ import (
 	"testing"
 	"time"
 
-	"hanzo.ai/ha/quasarkeeper"
+	"hanzo.ai/ha/keeper"
 )
 
-func soloServer(t *testing.T) *quasarkeeper.Server {
+func soloServer(t *testing.T) *keeper.Server {
 	t.Helper()
-	kp, err := quasarkeeper.GenerateValidatorKeyPair("solo", "127.0.0.1:0")
+	kp, err := keeper.GenerateValidatorKeyPair("solo", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	pki, err := quasarkeeper.GeneratePurePQClusterPKI([]string{"solo"}, "")
+	pki, err := keeper.GeneratePurePQClusterPKI([]string{"solo"}, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -42,12 +42,12 @@ func soloServer(t *testing.T) *quasarkeeper.Server {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv, err := quasarkeeper.NewServer(quasarkeeper.ServerConfig{
+	srv, err := keeper.NewServer(keeper.ServerConfig{
 		ClientAddr: "127.0.0.1:0",
 		Logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
-		Engine: quasarkeeper.EngineConfig{
+		Engine: keeper.EngineConfig{
 			NodeID: "solo", ZAPAddr: "127.0.0.1:0", Keys: kp,
-			Validators: []quasarkeeper.ValidatorIdentity{kp.Identity()},
+			Validators: []keeper.ValidatorIdentity{kp.Identity()},
 			TLSConfig:  tlsCfg, PurePQ: true,
 		},
 	})
@@ -65,7 +65,7 @@ func soloServer(t *testing.T) *quasarkeeper.Server {
 // the one that does is loopback only.
 func TestAdminWritesAreNotOnTheStatusListener(t *testing.T) {
 	srv := soloServer(t)
-	batch, _ := json.Marshal(quasarkeeper.ImportBatch{Nodes: []quasarkeeper.ZNode{{Path: "/c4/a", Data: []byte("x")}}})
+	batch, _ := json.Marshal(keeper.ImportBatch{Nodes: []keeper.ZNode{{Path: "/c4/a", Data: []byte("x")}}})
 
 	status := httptest.NewServer(statusMux(srv))
 	defer status.Close()
@@ -109,7 +109,7 @@ func TestAdminWritesAreNotOnTheStatusListener(t *testing.T) {
 	}
 }
 
-func znodeAt(srv *quasarkeeper.Server, path string) (string, bool) {
+func znodeAt(srv *keeper.Server, path string) (string, bool) {
 	for _, n := range srv.Engine().Tree().ExportSnapshot(0).Nodes {
 		if n.Path == path {
 			return string(n.Data), true
@@ -147,9 +147,9 @@ func TestClusterIdentityBindsSeedToPublishedKey(t *testing.T) {
 		"q-2": bytes.Repeat([]byte{3}, 32),
 	}
 	peers := map[string]string{"q-0": "10.0.0.1:9234", "q-1": "10.0.0.2:9234", "q-2": "10.0.0.3:9234"}
-	var set []quasarkeeper.ValidatorIdentity
+	var set []keeper.ValidatorIdentity
 	for _, id := range []string{"q-0", "q-1", "q-2"} {
-		kp, err := quasarkeeper.DeriveValidatorKeyPair(seeds[id], id, peers[id])
+		kp, err := keeper.DeriveValidatorKeyPair(seeds[id], id, peers[id])
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -232,23 +232,23 @@ func TestKMSClientReadsMemberSecrets(t *testing.T) {
 
 	k := newKMSClient(srv.URL+"/", "prod")
 	ctx := context.Background()
-	got, err := k.secrets(ctx, "/quasarkeeper/members/q-1", "seed", "tls.key")
+	got, err := k.secrets(ctx, "/quasar/members/q-1", "seed", "tls.key")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got["seed"] != "quasarkeeper/members/q-1/seed" || got["tls.key"] != "quasarkeeper/members/q-1/tls.key" {
+	if got["seed"] != "quasar/members/q-1/seed" || got["tls.key"] != "quasar/members/q-1/tls.key" {
 		t.Fatalf("values: %v", got)
 	}
 	if exchanges.Load() != 1 {
 		t.Fatalf("exchanges: %d, want 1", exchanges.Load())
 	}
-	if _, err := k.secret(ctx, "access-1", "/quasarkeeper/shared", "empty"); err == nil {
+	if _, err := k.secret(ctx, "access-1", "/quasar/shared", "empty"); err == nil {
 		t.Fatal("an empty secret was accepted")
 	}
-	if _, err := k.secret(ctx, "access-1", "/quasarkeeper/shared", "missing"); err == nil {
+	if _, err := k.secret(ctx, "access-1", "/quasar/shared", "missing"); err == nil {
 		t.Fatal("a missing secret returned a value")
 	}
-	if _, err := k.secret(ctx, "stale", "/quasarkeeper/shared", "ca.crt"); err == nil {
+	if _, err := k.secret(ctx, "stale", "/quasar/shared", "ca.crt"); err == nil {
 		t.Fatal("a refused token returned a value")
 	}
 
@@ -257,7 +257,7 @@ func TestKMSClientReadsMemberSecrets(t *testing.T) {
 	}
 	short, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
 	defer cancel()
-	if _, err := k.secrets(short, "/quasarkeeper/shared", "ca.crt"); err == nil {
+	if _, err := k.secrets(short, "/quasar/shared", "ca.crt"); err == nil {
 		t.Fatal("an assertion IAM refuses read a secret")
 	}
 }
@@ -266,7 +266,7 @@ func TestKMSClientReadsMemberSecrets(t *testing.T) {
 // two members complete a Pure-PQ handshake with each other, and a member of a
 // different authority does not.
 func TestMintedMemberCertsHandshake(t *testing.T) {
-	ids := []string{"quasarkeeper-0", "quasarkeeper-1"}
+	ids := []string{"quasar-0", "quasar-1"}
 	a, err := mintPKI(ids)
 	if err != nil {
 		t.Fatal(err)
@@ -275,7 +275,7 @@ func TestMintedMemberCertsHandshake(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const name = "quasarkeeper.hanzo.internal"
+	const name = "quasar.hanzo.internal"
 	load := func(b *pkiBundle, id string) *tls.Config {
 		cfg, err := loadPurePQTLS([]byte(b.Members[id]["tls.crt"]), []byte(b.Members[id]["tls.key"]), []byte(b.CA), name, id)
 		if err != nil {
@@ -329,14 +329,14 @@ func TestMintedMemberCertsHandshake(t *testing.T) {
 // refuses what would strand it later: another member's certificate in its
 // folder, or a seed that does not belong to the published identity.
 func TestLoadMemberKeysFromKMS(t *testing.T) {
-	ids := []string{"quasarkeeper-0", "quasarkeeper-1", "quasarkeeper-2"}
+	ids := []string{"quasar-0", "quasar-1", "quasar-2"}
 	peers := map[string]string{}
 	seeds := map[string][]byte{}
-	var set []quasarkeeper.ValidatorIdentity
+	var set []keeper.ValidatorIdentity
 	for i, id := range ids {
 		peers[id] = fmt.Sprintf("10.0.0.%d:9234", i+1)
 		seeds[id] = bytes.Repeat([]byte{byte(i + 1)}, 32)
-		kp, err := quasarkeeper.DeriveValidatorKeyPair(seeds[id], id, peers[id])
+		kp, err := keeper.DeriveValidatorKeyPair(seeds[id], id, peers[id])
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -349,11 +349,11 @@ func TestLoadMemberKeysFromKMS(t *testing.T) {
 	}
 
 	var mu sync.Mutex
-	store := map[string]string{"quasarkeeper/shared/ca.crt": bundle.CA, "quasarkeeper/shared/validators": string(published)}
+	store := map[string]string{"quasar/shared/ca.crt": bundle.CA, "quasar/shared/validators": string(published)}
 	for _, id := range ids {
-		store["quasarkeeper/members/"+id+"/seed"] = string(seeds[id])
-		store["quasarkeeper/members/"+id+"/tls.crt"] = bundle.Members[id]["tls.crt"]
-		store["quasarkeeper/members/"+id+"/tls.key"] = bundle.Members[id]["tls.key"]
+		store["quasar/members/"+id+"/seed"] = string(seeds[id])
+		store["quasar/members/"+id+"/tls.crt"] = bundle.Members[id]["tls.crt"]
+		store["quasar/members/"+id+"/tls.key"] = bundle.Members[id]["tls.key"]
 	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/v1/iam/oauth/token" {
@@ -380,23 +380,23 @@ func TestLoadMemberKeysFromKMS(t *testing.T) {
 	k := newKMSClient(srv.URL, "prod")
 	ctx := context.Background()
 	for _, id := range ids {
-		cfg, kp, vals, err := loadMemberKeys(ctx, k, "/quasarkeeper", id, peers, "quasarkeeper.hanzo.internal")
+		cfg, kp, vals, err := loadMemberKeys(ctx, k, "/quasar", id, peers, "quasar.hanzo.internal")
 		if err != nil || cfg == nil || kp.Identity().NodeID != id || len(vals) != 3 {
 			t.Fatalf("%s: %v", id, err)
 		}
 	}
 
 	mu.Lock()
-	store["quasarkeeper/members/quasarkeeper-1/tls.crt"] = bundle.Members["quasarkeeper-0"]["tls.crt"]
-	store["quasarkeeper/members/quasarkeeper-1/tls.key"] = bundle.Members["quasarkeeper-0"]["tls.key"]
+	store["quasar/members/quasar-1/tls.crt"] = bundle.Members["quasar-0"]["tls.crt"]
+	store["quasar/members/quasar-1/tls.key"] = bundle.Members["quasar-0"]["tls.key"]
 	mu.Unlock()
-	if _, _, _, err := loadMemberKeys(ctx, k, "/quasarkeeper", "quasarkeeper-1", peers, "quasarkeeper.hanzo.internal"); err == nil {
+	if _, _, _, err := loadMemberKeys(ctx, k, "/quasar", "quasar-1", peers, "quasar.hanzo.internal"); err == nil {
 		t.Fatal("another member's certificate was accepted")
 	}
 	mu.Lock()
-	store["quasarkeeper/members/quasarkeeper-2/seed"] = string(seeds["quasarkeeper-0"])
+	store["quasar/members/quasar-2/seed"] = string(seeds["quasar-0"])
 	mu.Unlock()
-	if _, _, _, err := loadMemberKeys(ctx, k, "/quasarkeeper", "quasarkeeper-2", peers, "quasarkeeper.hanzo.internal"); err == nil {
+	if _, _, _, err := loadMemberKeys(ctx, k, "/quasar", "quasar-2", peers, "quasar.hanzo.internal"); err == nil {
 		t.Fatal("another member's seed was accepted")
 	}
 }

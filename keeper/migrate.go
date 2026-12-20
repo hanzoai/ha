@@ -3,7 +3,7 @@
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 
-package quasarkeeper
+package keeper
 
 import (
 	"bytes"
@@ -62,7 +62,7 @@ func dialZKWire(addr string, timeout time.Duration) (*zkWireClient, error) {
 	proto, err := wr.readInt32()
 	if err != nil || proto == ProtoVersionReject {
 		_ = conn.Close()
-		return nil, fmt.Errorf("quasarkeeper: zk handshake rejected (proto=%d, err=%v)", proto, err)
+		return nil, fmt.Errorf("keeper: zk handshake rejected (proto=%d, err=%v)", proto, err)
 	}
 	_ = conn.SetDeadline(time.Time{})
 	return &zkWireClient{conn: conn}, nil
@@ -177,7 +177,7 @@ func ExportSubtree(ctx context.Context, addr, rootPath string, workers int) ([]Z
 	}
 	rootClean, ok := normalizePath(rootPath)
 	if !ok {
-		return nil, ExportStats{}, fmt.Errorf("quasarkeeper: invalid root path %q", rootPath)
+		return nil, ExportStats{}, fmt.Errorf("keeper: invalid root path %q", rootPath)
 	}
 	start := time.Now()
 
@@ -377,7 +377,7 @@ func ExportSubtree(ctx context.Context, addr, rootPath string, workers int) ([]Z
 }
 
 // ImportBatchesHTTP streams nodes in chunked gzipped ImportBatch requests to
-// a running Quasar Keeper admin endpoint (/admin/import-batch), committing
+// a running Quasar admin endpoint (/admin/import-batch), committing
 // every chunk through 3-node BLS-12-381 + ML-DSA-65 Quasar consensus.
 func ImportBatchesHTTP(ctx context.Context, adminURL string, nodes []ZNode, maxZxid int64, batchSize int) (int, error) {
 	if batchSize <= 0 {
@@ -435,7 +435,7 @@ func ImportBatchesHTTP(ctx context.Context, adminURL string, nodes []ZNode, maxZ
 }
 
 // VerifySpotChecks compares sample znode payloads and stats byte-for-byte
-// between exported source nodes and a live Quasar Keeper TCP :9181 endpoint.
+// between exported source nodes and a live Quasar TCP :9181 endpoint.
 func VerifySpotChecks(addr string, nodes []ZNode, maxSamples int) (int, error) {
 	if maxSamples <= 0 {
 		maxSamples = 50
@@ -490,7 +490,7 @@ func VerifySpotChecks(addr string, nodes []ZNode, maxSamples int) (int, error) {
 // to addr and returns the raw response.
 func QueryFourLetterWord(addr, cmd string, timeout time.Duration) (string, error) {
 	if len(cmd) != 4 {
-		return "", errors.New("quasarkeeper: 4lw command must be 4 bytes")
+		return "", errors.New("keeper: 4lw command must be 4 bytes")
 	}
 	conn, err := net.DialTimeout("tcp", addr, timeout)
 	if err != nil {

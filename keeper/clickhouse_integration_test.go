@@ -3,7 +3,7 @@
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 
-package quasarkeeper
+package keeper
 
 import (
 	"bytes"
@@ -171,7 +171,7 @@ func startClickHouseReplica(t *testing.T, bin, replicaName string, keeperAddrs [
 
 // TestClickHouseReplicatedMergeTreeOnThreeNodeQuasarKeeper proves a real
 // 2-replica ClickHouse / Hanzo Datastore ReplicatedMergeTree cluster replicates
-// data end-to-end across a 3-node Native Go Quasar Keeper (BLS-12-381 +
+// data end-to-end across a 3-node Native Go Quasar (BLS-12-381 +
 // ML-DSA-65 over Pure-PQ mTLS ZAP) with embedded NuRaft completely disabled.
 func TestClickHouseReplicatedMergeTreeOnThreeNodeQuasarKeeper(t *testing.T) {
 	bin := findDatastoreBinary()
@@ -190,7 +190,7 @@ func TestClickHouseReplicatedMergeTreeOnThreeNodeQuasarKeeper(t *testing.T) {
 	if err != nil {
 		t.Fatalf("replica-1 SELECT version() failed: %v", err)
 	}
-	t.Logf("Running real 2-replica ReplicatedMergeTree E2E against %s (version=%s) on 3-node Quasar Keeper (ZERO NuRaft)", bin, ver)
+	t.Logf("Running real 2-replica ReplicatedMergeTree E2E against %s (version=%s) on 3-node Quasar (ZERO NuRaft)", bin, ver)
 
 	// Confirm system.zookeeper works on both replicas.
 	if out, err := chHTTPQuery(t, r1HTTP, "SELECT name FROM system.zookeeper WHERE path='/' ORDER BY name"); err != nil {
@@ -200,7 +200,7 @@ func TestClickHouseReplicatedMergeTreeOnThreeNodeQuasarKeeper(t *testing.T) {
 		t.Logf("replica-1 system.zookeeper '/': %s", strings.ReplaceAll(out, "\n", ", "))
 	}
 
-	// Create ReplicatedMergeTree table on BOTH replicas backed by Quasar Keeper.
+	// Create ReplicatedMergeTree table on BOTH replicas backed by Quasar.
 	createDDL := `CREATE TABLE default.quasar_events (
 		id UInt64,
 		val Int64,
@@ -228,7 +228,7 @@ func TestClickHouseReplicatedMergeTreeOnThreeNodeQuasarKeeper(t *testing.T) {
 		t.Fatalf("INSERT batch 3 on replica-2 failed: %v", err)
 	}
 
-	// Wait for replication via Quasar Keeper watches & log entries to converge on BOTH replicas.
+	// Wait for replication via Quasar watches & log entries to converge on BOTH replicas.
 	want := "6\t7000\talpha,beta,delta,epsilon,gamma,zeta"
 	checkSQL := "SELECT count(), sum(val), arrayStringConcat(arraySort(groupArray(msg)), ',') FROM default.quasar_events"
 	deadline := time.Now().Add(20 * time.Second)
@@ -259,18 +259,18 @@ func TestClickHouseReplicatedMergeTreeOnThreeNodeQuasarKeeper(t *testing.T) {
 		}
 	}
 
-	// Verify 4LW mntr on all 3 Quasar Keeper nodes shows active znodes & Pure-PQ Quasar crypto.
+	// Verify 4LW mntr on all 3 Quasar nodes shows active znodes & Pure-PQ Quasar crypto.
 	for i, srv := range servers {
 		mntr := sendFourLetterWord(t, srv.Addr(), "mntr")
 		if !strings.Contains(mntr, "zk_quasar_pure_pq\ttrue") {
-			t.Fatalf("quasar keeper %d missing pure_pq flag:\n%s", i, mntr)
+			t.Fatalf("quasar %d missing pure_pq flag:\n%s", i, mntr)
 		}
 		if i == 0 {
-			t.Logf("Quasar Keeper node 0 mntr:\n%s", mntr)
+			t.Logf("Quasar node 0 mntr:\n%s", mntr)
 		}
 	}
 
-	// Prove Quasar Keeper failover WHILE ClickHouse is live: kill the active Keeper leader,
+	// Prove Quasar failover WHILE ClickHouse is live: kill the active Keeper leader,
 	// insert a new row on replica-1, and verify it replicates to replica-2 on the surviving 2/3 Quasar quorum!
 	leaderIdx := -1
 	for i, srv := range servers {
@@ -280,7 +280,7 @@ func TestClickHouseReplicatedMergeTreeOnThreeNodeQuasarKeeper(t *testing.T) {
 		}
 	}
 	if leaderIdx >= 0 {
-		t.Logf("Killing active Quasar Keeper leader qk-%d mid-replication...", leaderIdx)
+		t.Logf("Killing active Quasar leader qk-%d mid-replication...", leaderIdx)
 		_ = servers[leaderIdx].Close()
 		servers[leaderIdx] = nil
 

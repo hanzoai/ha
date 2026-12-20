@@ -84,18 +84,19 @@ type ValidatorKeyPair struct {
 
 // DeriveValidatorKeyPair deterministically derives a BLS-12-381 and FIPS 204
 // ML-DSA-65 keypair for nodeID from that member's own secret seed, so a member
-// keeps the same keys across restarts and no member can compute another's.
+// keeps the same keys across restarts and no member can compute another's. The
+// two labels are part of the derivation: changing either changes every key.
 func DeriveValidatorKeyPair(memberSeed []byte, nodeID, zapAddr string) (*ValidatorKeyPair, error) {
 	if len(memberSeed) < 32 || nodeID == "" {
 		return nil, errors.New("quasar: a member seed of at least 32 bytes and a nodeID are required")
 	}
-	blsIn := append([]byte("hanzo/quasarkeeper/bls/v1:"+nodeID+":"), memberSeed...)
+	blsIn := append([]byte("hanzo/quasar/bls/v1:"+nodeID+":"), memberSeed...)
 	blsSeed := sha256.Sum256(blsIn)
 	blsSec, err := bls.SecretKeyFromSeed(blsSeed[:])
 	if err != nil {
 		return nil, fmt.Errorf("quasar: derive BLS key: %w", err)
 	}
-	mlIn := append([]byte("hanzo/quasarkeeper/mldsa65/v1:"+nodeID+":"), memberSeed...)
+	mlIn := append([]byte("hanzo/quasar/mldsa65/v1:"+nodeID+":"), memberSeed...)
 	mlSeed := sha256.Sum256(mlIn)
 	mlPriv, err := stdmldsa.NewPrivateKey(stdmldsa.MLDSA65(), mlSeed[:])
 	if err != nil {
@@ -197,7 +198,7 @@ func GeneratePurePQClusterPKI(nodeIDs []string, dnsSuffix string) (*PurePQCluste
 		if err != nil {
 			return nil, fmt.Errorf("quasar: generate ML-DSA-65 key for %s: %w", nid, err)
 		}
-		dnsNames := []string{nid, "localhost", "quasar.hanzo.internal", "quasarkeeper.hanzo.internal"}
+		dnsNames := []string{nid, "localhost", "quasar.hanzo.internal"}
 		if dnsSuffix != "" {
 			dnsNames = append(dnsNames, nid+"."+dnsSuffix)
 		}

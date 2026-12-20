@@ -26,9 +26,9 @@ import (
 	hraft "github.com/hashicorp/raft"
 	raftboltdb "github.com/hashicorp/raft-boltdb/v2"
 
+	"hanzo.ai/ha/keeper"
 	"hanzo.ai/ha/quasar"
 	"hanzo.ai/ha/quasarha"
-	"hanzo.ai/ha/quasarkeeper"
 	qraft "hanzo.ai/ha/raft"
 )
 
@@ -444,19 +444,19 @@ func startRaftOverQuasarCluster(tb testing.TB, walDir bool) ([]*qraft.Node, []*q
 	return nodes, fsms
 }
 
-func startZKOverQuasarCluster(tb testing.TB, walDir bool) []*quasarkeeper.Server {
+func startZKOverQuasarCluster(tb testing.TB, walDir bool) []*keeper.Server {
 	tb.Helper()
 	ids := []string{"zk-0", "zk-1", "zk-2"}
-	pki, err := quasarkeeper.GeneratePurePQClusterPKI(ids, "")
+	pki, err := keeper.GeneratePurePQClusterPKI(ids, "")
 	if err != nil {
 		tb.Fatal(err)
 	}
 	addrs := make([]string, 3)
-	kps := make([]*quasarkeeper.ValidatorKeyPair, 3)
-	vals := make([]quasarkeeper.ValidatorIdentity, 3)
+	kps := make([]*keeper.ValidatorKeyPair, 3)
+	vals := make([]keeper.ValidatorIdentity, 3)
 	for i, id := range ids {
 		addrs[i] = reservePort(tb)
-		kp, err := quasarkeeper.GenerateValidatorKeyPair(id, addrs[i])
+		kp, err := keeper.GenerateValidatorKeyPair(id, addrs[i])
 		if err != nil {
 			tb.Fatal(err)
 		}
@@ -464,7 +464,7 @@ func startZKOverQuasarCluster(tb testing.TB, walDir bool) []*quasarkeeper.Server
 		vals[i] = kp.Identity()
 	}
 
-	srvs := make([]*quasarkeeper.Server, 3)
+	srvs := make([]*keeper.Server, 3)
 	for i, id := range ids {
 		tlsCfg, err := pki.NodeTLSConfig(id)
 		if err != nil {
@@ -474,10 +474,10 @@ func startZKOverQuasarCluster(tb testing.TB, walDir bool) []*quasarkeeper.Server
 		if walDir {
 			dir = tb.TempDir()
 		}
-		s, err := quasarkeeper.NewServer(quasarkeeper.ServerConfig{
+		s, err := keeper.NewServer(keeper.ServerConfig{
 			ClientAddr: "127.0.0.1:0",
 			Logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
-			Engine: quasarkeeper.EngineConfig{
+			Engine: keeper.EngineConfig{
 				NodeID:            id,
 				ZAPAddr:           addrs[i],
 				Keys:              kps[i],
@@ -594,7 +594,7 @@ func (c *zkWireClient) Create(path string, data []byte) error {
 	c.xid++
 	var buf bytes.Buffer
 	_ = binary.Write(&buf, binary.BigEndian, c.xid)
-	_ = binary.Write(&buf, binary.BigEndian, int32(quasarkeeper.OpCreate))
+	_ = binary.Write(&buf, binary.BigEndian, int32(keeper.OpCreate))
 	c.writeString(&buf, path)
 	c.writeBytes(&buf, data)
 	_ = binary.Write(&buf, binary.BigEndian, int32(1))
@@ -609,7 +609,7 @@ func (c *zkWireClient) Set(path string, data []byte) error {
 	c.xid++
 	var buf bytes.Buffer
 	_ = binary.Write(&buf, binary.BigEndian, c.xid)
-	_ = binary.Write(&buf, binary.BigEndian, int32(quasarkeeper.OpSet))
+	_ = binary.Write(&buf, binary.BigEndian, int32(keeper.OpSet))
 	c.writeString(&buf, path)
 	c.writeBytes(&buf, data)
 	_ = binary.Write(&buf, binary.BigEndian, int32(-1))
@@ -620,9 +620,9 @@ func (c *zkWireClient) MultiSet(paths []string, data []byte) error {
 	c.xid++
 	var buf bytes.Buffer
 	_ = binary.Write(&buf, binary.BigEndian, c.xid)
-	_ = binary.Write(&buf, binary.BigEndian, int32(quasarkeeper.OpMulti))
+	_ = binary.Write(&buf, binary.BigEndian, int32(keeper.OpMulti))
 	for _, p := range paths {
-		_ = binary.Write(&buf, binary.BigEndian, int32(quasarkeeper.OpSet))
+		_ = binary.Write(&buf, binary.BigEndian, int32(keeper.OpSet))
 		buf.WriteByte(0)
 		_ = binary.Write(&buf, binary.BigEndian, int32(-1))
 		c.writeString(&buf, p)
@@ -639,7 +639,7 @@ func (c *zkWireClient) Get(path string) error {
 	c.xid++
 	var buf bytes.Buffer
 	_ = binary.Write(&buf, binary.BigEndian, c.xid)
-	_ = binary.Write(&buf, binary.BigEndian, int32(quasarkeeper.OpGet))
+	_ = binary.Write(&buf, binary.BigEndian, int32(keeper.OpGet))
 	c.writeString(&buf, path)
 	buf.WriteByte(0)
 	return c.roundTrip(buf.Bytes())
@@ -1149,7 +1149,7 @@ func BenchmarkLinearizableRead_Follower_RaftAdaptorQuasar(b *testing.B) {
 
 func BenchmarkLinearizableRead_Follower_ZooKeeperAdaptorQuasar(b *testing.B) {
 	srvs := startZKOverQuasarCluster(b, false)
-	var leader, follower *quasarkeeper.Server
+	var leader, follower *keeper.Server
 	for _, s := range srvs {
 		if s.Engine().Status().IsLeader {
 			leader = s
@@ -1560,7 +1560,7 @@ func TestFullBenchmarkReport(t *testing.T) {
 	{
 		baseHeap := currentHeapMiB()
 		srvs := startZKOverQuasarCluster(t, true)
-		var leader, follower *quasarkeeper.Server
+		var leader, follower *keeper.Server
 		var leaderIdx int
 		for i, s := range srvs {
 			if s.Engine().Status().IsLeader {
