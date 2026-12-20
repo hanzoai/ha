@@ -207,6 +207,8 @@ func runServer(args []string) {
 				"validators":     st.Validators,
 				"threshold":      st.Threshold,
 				"quorum_healthy": st.QuorumHealthy,
+				"lag":            st.Lag,
+				"ready":          st.Ready,
 				"pure_pq":        st.PurePQ,
 				"crypto":         st.Crypto,
 				"znode_count":    znodes,
@@ -215,7 +217,7 @@ func runServer(args []string) {
 				"state_hash":     st.StateHash,
 			}
 			w.Header().Set("Content-Type", "application/json")
-			if !st.QuorumHealthy {
+			if !st.Ready {
 				w.WriteHeader(http.StatusServiceUnavailable)
 			}
 			_ = json.NewEncoder(w).Encode(payload)
