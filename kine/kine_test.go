@@ -254,7 +254,7 @@ func TestKineStoreGetRotatesPastStalledEndpoint(t *testing.T) {
 }
 
 func TestPQTLSConfigPinningAndImmutability(t *testing.T) {
-	// nil base produces valid PQ-pinned TLS 1.3 config preferring pure MLKEM1024.
+	// nil base produces valid PQ-pinned TLS 1.3 config offering MLKEM1024 only.
 	nilPinned := PQTLSConfig(nil)
 	if nilPinned == nil {
 		t.Fatal("PQTLSConfig(nil) returned nil")
@@ -262,10 +262,8 @@ func TestPQTLSConfigPinningAndImmutability(t *testing.T) {
 	if nilPinned.MinVersion != tls.VersionTLS13 {
 		t.Fatalf("MinVersion = %#x, want TLS 1.3 (%#x)", nilPinned.MinVersion, tls.VersionTLS13)
 	}
-	if len(nilPinned.CurvePreferences) != 2 ||
-		nilPinned.CurvePreferences[0] != tls.MLKEM1024 ||
-		nilPinned.CurvePreferences[1] != tls.X25519MLKEM768 {
-		t.Fatalf("CurvePreferences = %v, want [%v %v]", nilPinned.CurvePreferences, tls.MLKEM1024, tls.X25519MLKEM768)
+	if len(nilPinned.CurvePreferences) != 1 || nilPinned.CurvePreferences[0] != tls.MLKEM1024 {
+		t.Fatalf("CurvePreferences = %v, want [%v]", nilPinned.CurvePreferences, tls.MLKEM1024)
 	}
 	if nilPinned.VerifyConnection == nil {
 		t.Fatal("PQTLSConfig(nil) did not attach VerifyConnection curve guard")
@@ -291,22 +289,22 @@ func TestPQTLSConfigPinningAndImmutability(t *testing.T) {
 	if pinned.MinVersion != tls.VersionTLS13 {
 		t.Fatalf("MinVersion = %#x, want TLS 1.3 (%#x)", pinned.MinVersion, tls.VersionTLS13)
 	}
-	if len(pinned.CurvePreferences) != 2 ||
-		pinned.CurvePreferences[0] != tls.MLKEM1024 ||
-		pinned.CurvePreferences[1] != tls.X25519MLKEM768 {
-		t.Fatalf("CurvePreferences = %v, want [%v %v]", pinned.CurvePreferences, tls.MLKEM1024, tls.X25519MLKEM768)
+	if len(pinned.CurvePreferences) != 1 || pinned.CurvePreferences[0] != tls.MLKEM1024 {
+		t.Fatalf("CurvePreferences = %v, want [%v]", pinned.CurvePreferences, tls.MLKEM1024)
 	}
 	if base.MinVersion != tls.VersionTLS12 || len(base.CurvePreferences) != 2 {
 		t.Fatalf("PQTLSConfig mutated caller's base config: min=%#x curves=%v", base.MinVersion, base.CurvePreferences)
 	}
 
-	// VerifyConnection rejects all classical / NIST-hybrid curves before calling base hook.
+	// VerifyConnection rejects every curve except MLKEM1024 (classical, NIST-hybrid
+	// and X25519MLKEM768) before calling base hook.
 	for _, disallowed := range []tls.CurveID{
 		0,
 		tls.CurveP256,
 		tls.CurveP384,
 		tls.CurveP521,
 		tls.X25519,
+		tls.X25519MLKEM768,
 		tls.SecP256r1MLKEM768,
 		tls.SecP384r1MLKEM1024,
 	} {
@@ -323,16 +321,13 @@ func TestPQTLSConfigPinningAndImmutability(t *testing.T) {
 		}
 	}
 
-	// Allowed PQ curves chain into caller's VerifyConnection.
-	for _, allowed := range []tls.CurveID{tls.MLKEM1024, tls.X25519MLKEM768} {
-		callerVerifyCalled = false
-		err := pinned.VerifyConnection(tls.ConnectionState{
-			Version: tls.VersionTLS13,
-			CurveID: allowed,
-		})
-		if !errors.Is(err, callerErr) || !callerVerifyCalled {
-			t.Fatalf("PQTLSConfig.VerifyConnection(%v) did not chain caller hook: called=%t err=%v", allowed, callerVerifyCalled, err)
-		}
+	// MLKEM1024 chains into caller's VerifyConnection.
+	callerVerifyCalled = false
+	if err := pinned.VerifyConnection(tls.ConnectionState{
+		Version: tls.VersionTLS13,
+		CurveID: tls.MLKEM1024,
+	}); !errors.Is(err, callerErr) || !callerVerifyCalled {
+		t.Fatalf("PQTLSConfig.VerifyConnection(MLKEM1024) did not chain caller hook: called=%t err=%v", callerVerifyCalled, err)
 	}
 
 	// Store wraps cfg.TLSConfig with PQTLSConfig automatically.
@@ -347,9 +342,8 @@ func TestPQTLSConfigPinningAndImmutability(t *testing.T) {
 		t.Fatal("Store.TLSConfig() returned nil")
 	}
 	if gotTLS.MinVersion != tls.VersionTLS13 ||
-		len(gotTLS.CurvePreferences) != 2 ||
-		gotTLS.CurvePreferences[0] != tls.MLKEM1024 ||
-		gotTLS.CurvePreferences[1] != tls.X25519MLKEM768 {
+		len(gotTLS.CurvePreferences) != 1 ||
+		gotTLS.CurvePreferences[0] != tls.MLKEM1024 {
 		t.Fatalf("Store TLSConfig not PQ-pinned: min=%#x curves=%v", gotTLS.MinVersion, gotTLS.CurvePreferences)
 	}
 
@@ -598,8 +592,8 @@ func TestPurePQTLSConfigMLKEM1024AndMLDSA65(t *testing.T) {
 		}
 	}
 
-	// 5. PQTLSConfig interoperates with PurePQTLSConfig over MLKEM1024, negotiates
-	// strictly PQ key exchange with PQTLSConfig peers, and rejects classical/NIST-hybrid curves.
+	// 5. PQTLSConfig interoperates with PurePQTLSConfig over MLKEM1024 and
+	// negotiates MLKEM1024 with PQTLSConfig peers.
 	pqServer := PQTLSConfig(&tls.Config{Certificates: []tls.Certificate{srvMLDSA}})
 	pqClient := PQTLSConfig(&tls.Config{
 		ServerName: "kine-server.hanzo.internal",
@@ -612,18 +606,56 @@ func TestPurePQTLSConfigMLKEM1024AndMLDSA65(t *testing.T) {
 			interopState.CurveID, ce, se)
 	}
 	pqState, ce, se := runTLSHandshakePair(t, pqServer, pqClient)
-	if ce != nil || se != nil || (pqState.CurveID != tls.MLKEM1024 && pqState.CurveID != tls.X25519MLKEM768) {
+	if ce != nil || se != nil || pqState.CurveID != tls.MLKEM1024 {
 		t.Fatalf("PQTLSConfig negotiated unexpected curve=%v ce=%v se=%v", pqState.CurveID, ce, se)
 	}
-	for _, classical := range []tls.CurveID{tls.CurveP256, tls.X25519, tls.SecP256r1MLKEM768} {
-		srvClassical := &tls.Config{
+}
+
+// PQTLSConfig accepts a peer offering MLKEM1024 and refuses a peer offering only
+// X25519MLKEM768 or only X25519, whichever side holds the PQTLSConfig.
+func TestPQTLSConfigRefusesHybridAndClassicalPeers(t *testing.T) {
+	srvCert, srvLeaf := makeSelfSignedMLDSA65Cert(t, "kine-server.hanzo.internal")
+	roots := x509.NewCertPool()
+	roots.AddCert(srvLeaf)
+
+	pqServer := func() *tls.Config {
+		return PQTLSConfig(&tls.Config{Certificates: []tls.Certificate{srvCert}})
+	}
+	pqClient := func() *tls.Config {
+		return PQTLSConfig(&tls.Config{ServerName: "kine-server.hanzo.internal", RootCAs: roots})
+	}
+	peerServer := func(curve tls.CurveID) *tls.Config {
+		return &tls.Config{
 			MinVersion:       tls.VersionTLS13,
-			CurvePreferences: []tls.CurveID{classical},
-			Certificates:     []tls.Certificate{srvMLDSA},
+			CurvePreferences: []tls.CurveID{curve},
+			Certificates:     []tls.Certificate{srvCert},
 		}
-		_, ce, se := runTLSHandshakePair(t, srvClassical, pqClient.Clone())
-		if ce == nil && se == nil {
-			t.Fatalf("PQTLSConfig accepted disallowed curve %v", classical)
+	}
+	peerClient := func(curve tls.CurveID) *tls.Config {
+		return &tls.Config{
+			MinVersion:       tls.VersionTLS13,
+			CurvePreferences: []tls.CurveID{curve},
+			ServerName:       "kine-server.hanzo.internal",
+			RootCAs:          roots,
+		}
+	}
+
+	// MLKEM1024 peers are accepted on both sides.
+	state, ce, se := runTLSHandshakePair(t, pqServer(), peerClient(tls.MLKEM1024))
+	if ce != nil || se != nil || state.CurveID != tls.MLKEM1024 {
+		t.Fatalf("PQ server <- MLKEM1024 client: curve=%v ce=%v se=%v", state.CurveID, ce, se)
+	}
+	state, ce, se = runTLSHandshakePair(t, peerServer(tls.MLKEM1024), pqClient())
+	if ce != nil || se != nil || state.CurveID != tls.MLKEM1024 {
+		t.Fatalf("MLKEM1024 server <- PQ client: curve=%v ce=%v se=%v", state.CurveID, ce, se)
+	}
+
+	for _, curve := range []tls.CurveID{tls.X25519MLKEM768, tls.X25519} {
+		if _, ce, se := runTLSHandshakePair(t, pqServer(), peerClient(curve)); ce == nil || se == nil {
+			t.Fatalf("PQ server accepted %v-only client: ce=%v se=%v", curve, ce, se)
+		}
+		if _, ce, se := runTLSHandshakePair(t, peerServer(curve), pqClient()); ce == nil || se == nil {
+			t.Fatalf("PQ client accepted %v-only server: ce=%v se=%v", curve, ce, se)
 		}
 	}
 }

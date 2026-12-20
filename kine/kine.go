@@ -84,40 +84,9 @@ func verifyPeerCertsMLDSA(cs tls.ConnectionState) error {
 }
 
 // PQTLSConfig returns a cloned *tls.Config pinned strictly to TLS 1.3 with
-// post-quantum key exchange preferring pure MLKEM1024 and allowing
-// X25519MLKEM768 fallback (disabling all classical P-256/P-384/P-521/X25519
-// and NIST-curve hybrid curves). It chains VerifyConnection to fail closed if
-// any non-PQ curve is negotiated.
+// ML-KEM-1024 as the only key exchange (no hybrid, no X25519, no NIST curve).
+// It chains VerifyConnection to fail closed if any other curve is negotiated.
 func PQTLSConfig(base *tls.Config) *tls.Config {
-	var cfg *tls.Config
-	if base != nil {
-		cfg = base.Clone()
-	} else {
-		cfg = &tls.Config{}
-	}
-	cfg.MinVersion = tls.VersionTLS13
-	cfg.CurvePreferences = []tls.CurveID{tls.MLKEM1024, tls.X25519MLKEM768}
-	prevVerify := cfg.VerifyConnection
-	cfg.VerifyConnection = func(cs tls.ConnectionState) error {
-		if cs.Version != tls.VersionTLS13 {
-			return fmt.Errorf("%w: TLS version %#x is not TLS 1.3", ErrNonPQCurve, cs.Version)
-		}
-		if cs.CurveID != tls.MLKEM1024 && cs.CurveID != tls.X25519MLKEM768 {
-			return fmt.Errorf("%w: got %v, want MLKEM1024 or X25519MLKEM768", ErrNonPQCurve, cs.CurveID)
-		}
-		if prevVerify != nil {
-			return prevVerify(cs)
-		}
-		return nil
-	}
-	return cfg
-}
-
-// PurePQTLSConfig returns a cloned *tls.Config enforcing 100% pure
-// post-quantum TLS 1.3: ONLY MLKEM1024 key exchange AND FIPS 204 ML-DSA
-// (ML-DSA-44/65/87) on all peer and verified-chain certificates (zero P-256,
-// zero ECDSA, zero RSA, zero Ed25519, zero X25519).
-func PurePQTLSConfig(base *tls.Config) *tls.Config {
 	var cfg *tls.Config
 	if base != nil {
 		cfg = base.Clone()
@@ -134,6 +103,27 @@ func PurePQTLSConfig(base *tls.Config) *tls.Config {
 		if cs.CurveID != tls.MLKEM1024 {
 			return fmt.Errorf("%w: got %v, want MLKEM1024", ErrNonPQCurve, cs.CurveID)
 		}
+		if prevVerify != nil {
+			return prevVerify(cs)
+		}
+		return nil
+	}
+	return cfg
+}
+
+// PurePQTLSConfig returns a cloned *tls.Config enforcing 100% pure
+// post-quantum TLS 1.3: PQTLSConfig (ML-KEM-1024 only) AND FIPS 204 ML-DSA
+// (ML-DSA-44/65/87) on all peer and verified-chain certificates (zero P-256,
+// zero ECDSA, zero RSA, zero Ed25519).
+func PurePQTLSConfig(base *tls.Config) *tls.Config {
+	var cfg *tls.Config
+	if base != nil {
+		cfg = base.Clone()
+	} else {
+		cfg = &tls.Config{}
+	}
+	prevVerify := cfg.VerifyConnection
+	cfg.VerifyConnection = func(cs tls.ConnectionState) error {
 		if err := verifyPeerCertsMLDSA(cs); err != nil {
 			return err
 		}
@@ -142,7 +132,7 @@ func PurePQTLSConfig(base *tls.Config) *tls.Config {
 		}
 		return nil
 	}
-	return cfg
+	return PQTLSConfig(cfg)
 }
 
 const (
@@ -167,7 +157,7 @@ type Config struct {
 	RPCTimeout  time.Duration
 	// TLSConfig enables TLS for etcd v3 / kine gRPC connections. Whenever non-nil,
 	// NewStore wraps it with PurePQTLSConfig (when PurePQ is true) or PQTLSConfig
-	// (TLS 1.3 preferring MLKEM1024 with X25519MLKEM768 fallback).
+	// (TLS 1.3, ML-KEM-1024 key exchange only).
 	TLSConfig *tls.Config
 	// RequirePQ enforces fail-closed post-quantum TLS transport: when true and
 	// TLSConfig is nil (and Dial is nil), Store refuses to dial plaintext and
