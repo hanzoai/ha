@@ -547,3 +547,87 @@ func TestReadyNeedsLeaderAndBoundedLag(t *testing.T) {
 		t.Fatal("ready with a silent leader")
 	}
 }
+
+// Writes that reach a follower are forwarded one request each; on the leader
+// they must join the same group commit as local writes instead of costing a
+// round apiece. A forwarded multi-payload batch still commits in one round.
+func TestForwardedWritesShareGroupCommit(t *testing.T) {
+	engines, sms := startThrottledCluster(t, false)
+	leader, _, followers := roles(t, engines)
+	f := followers[0]
+
+	const n, workers = 200, 32
+	h0 := leader.Status().Height
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	var next atomic.Int64
+	var wg sync.WaitGroup
+	errs := make(chan error, n)
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				i := int(next.Add(1)) - 1
+				if i >= n {
+					return
+				}
+				if _, err := f.Submit(ctx, encodeKVPayload(fmt.Sprintf("fw-%d", i), []byte("v"))); err != nil {
+					errs <- fmt.Errorf("write %d: %w", i, err)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+	rounds := leader.Status().Height - h0
+	t.Logf("%d forwarded writes committed in %d rounds", n, rounds)
+	if rounds > n/2 {
+		t.Fatalf("forwarded writes took %d rounds for %d writes; want at most %d", rounds, n, n/2)
+	}
+
+	// A forwarded batch is one round, applied in order.
+	h1 := leader.Status().Height
+	var batch [][]byte
+	for i := 0; i < 5; i++ {
+		batch = append(batch, encodeKVPayload("ord", []byte{byte('a' + i)}))
+	}
+	if _, err := f.SubmitBatch(ctx, batch); err != nil {
+		t.Fatal(err)
+	}
+	if got := leader.Status().Height - h1; got != 1 {
+		t.Fatalf("forwarded batch took %d rounds, want 1", got)
+	}
+
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		want := sms[0].StateHash()
+		same := true
+		for _, sm := range sms {
+			if sm.StateHash() != want {
+				same = false
+			}
+		}
+		if same {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("state hashes did not converge")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	for i, sm := range sms {
+		if v, ok := sm.kvSM.Get("ord"); !ok || string(v) != "e" {
+			t.Fatalf("node %d ord=%q ok=%v, want last payload e", i, v, ok)
+		}
+		for j := 0; j < n; j++ {
+			if _, ok := sm.kvSM.Get(fmt.Sprintf("fw-%d", j)); !ok {
+				t.Fatalf("node %d missing fw-%d", i, j)
+			}
+		}
+	}
+}

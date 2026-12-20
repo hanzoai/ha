@@ -212,8 +212,9 @@ type batchWaiter struct {
 }
 
 type batchWaiterResult struct {
-	res Result
-	err error
+	res   Result
+	entry CommittedEntry // the round that committed the payload
+	err   error
 }
 
 // Quasar executes unified native Lux Quasar dual-layer PQ consensus
@@ -783,19 +784,8 @@ func (e *Quasar) Submit(ctx context.Context, payload []byte) (Result, error) {
 	}
 
 	// Fast path on leader with adaptive group-commit coalescing.
-	if e.maxBatchSize > 1 && e.currentLeader() == e.cfg.NodeID {
-		w := &batchWaiter{
-			payload: payload,
-			done:    make(chan batchWaiterResult, 1),
-		}
-		e.batchMu.Lock()
-		e.batchPending = append(e.batchPending, w)
-		e.batchMu.Unlock()
-		select {
-		case e.batchNotify <- struct{}{}:
-		default:
-		}
-
+	if e.coalesces() {
+		w := e.enqueue(payload)
 		select {
 		case out := <-w.done:
 			if out.err == nil || !errors.Is(out.err, ErrNotLeader) {
@@ -817,6 +807,79 @@ func (e *Quasar) Submit(ctx context.Context, payload []byte) (Result, error) {
 		return Result{}, nil
 	}
 	return results[0], nil
+}
+
+// coalesces reports whether a single-payload write on this node joins the
+// group commit: only the leader batches, and only when batching is enabled.
+func (e *Quasar) coalesces() bool {
+	return e.maxBatchSize > 1 && e.currentLeader() == e.cfg.NodeID
+}
+
+// enqueue queues payload for the next group-commit round and wakes batchLoop.
+func (e *Quasar) enqueue(payload []byte) *batchWaiter {
+	w := &batchWaiter{
+		payload: payload,
+		done:    make(chan batchWaiterResult, 1),
+	}
+	e.batchMu.Lock()
+	e.batchPending = append(e.batchPending, w)
+	e.batchMu.Unlock()
+	select {
+	case e.batchNotify <- struct{}{}:
+	default:
+	}
+	return w
+}
+
+// dequeue removes w if batchLoop has not taken it yet, reporting whether it did.
+func (e *Quasar) dequeue(w *batchWaiter) bool {
+	e.batchMu.Lock()
+	defer e.batchMu.Unlock()
+	for i, q := range e.batchPending {
+		if q == w {
+			e.batchPending = append(e.batchPending[:i], e.batchPending[i+1:]...)
+			return true
+		}
+	}
+	return false
+}
+
+// proposeForwarded commits a forwarded request on the leader. A single payload
+// joins the same group commit as local writes; a multi-payload batch keeps its
+// own round so its payloads commit together and in order. A write still queued
+// at the bound was never proposed, so it is withdrawn and reported as quorum
+// lost (the follower may retry it); one already taken is awaited, since its
+// round is bounded by batchLoop and may have been sent.
+func (e *Quasar) proposeForwarded(payloads [][]byte) ([]Result, CommittedEntry, error) {
+	const bound = 4 * time.Second
+	if len(payloads) != 1 || e.maxBatchSize <= 1 {
+		pctx, pcancel := context.WithTimeout(e.ctx, bound)
+		defer pcancel()
+		return e.proposeAsLeader(pctx, payloads)
+	}
+	w := e.enqueue(payloads[0])
+	timer := time.NewTimer(bound)
+	defer timer.Stop()
+	select {
+	case out := <-w.done:
+		if out.err != nil {
+			return nil, CommittedEntry{}, out.err
+		}
+		return []Result{out.res}, out.entry, nil
+	case <-timer.C:
+		if e.dequeue(w) {
+			return nil, CommittedEntry{}, ErrQuorumLost
+		}
+	case <-e.ctx.Done():
+		if e.dequeue(w) {
+			return nil, CommittedEntry{}, ErrClosed
+		}
+	}
+	out := <-w.done
+	if out.err != nil {
+		return nil, CommittedEntry{}, out.err
+	}
+	return []Result{out.res}, out.entry, nil
 }
 
 // SubmitBatch commits payloads atomically in ONE Quasar PQ consensus round
@@ -929,16 +992,16 @@ func (e *Quasar) batchLoop() {
 			}
 
 			pctx, pcancel := context.WithTimeout(e.ctx, defaultRPCTimeout)
-			results, _, err := e.proposeAsLeader(pctx, payloads)
+			results, entry, err := e.proposeAsLeader(pctx, payloads)
 			pcancel()
 
 			for i, w := range waiters {
 				if err != nil {
 					w.done <- batchWaiterResult{err: err}
 				} else if i < len(results) {
-					w.done <- batchWaiterResult{res: results[i]}
+					w.done <- batchWaiterResult{res: results[i], entry: entry}
 				} else {
-					w.done <- batchWaiterResult{}
+					w.done <- batchWaiterResult{entry: entry}
 				}
 			}
 		}
@@ -2069,9 +2132,7 @@ func (e *Quasar) handleZAPForward(_ context.Context, from string, msg *zap.Messa
 			if len(payloads) == 0 {
 				payloads = [][]byte{fReq.Payload}
 			}
-			pctx, pcancel := context.WithTimeout(e.ctx, 4*time.Second)
-			results, entry, err := e.proposeAsLeader(pctx, payloads)
-			pcancel()
+			results, entry, err := e.proposeForwarded(payloads)
 			if err != nil {
 				out.OK = false
 				out.LeaderID = e.currentLeader()
