@@ -77,13 +77,13 @@ var errNotSent = errors.New("quasar: request not sent")
 
 var errPeerBusy = fmt.Errorf("%w: peer has too many calls in flight", errNotSent)
 
-// maxForcedRefusals bounds how many snapshots a forced resync refuses, each
-// because the node moved past it while it downloaded, before it gives up.
-const maxForcedRefusals = 3
-
 // errSnapshotBehind marks a snapshot the node refused to install because it is
 // below the node's own height.
 var errSnapshotBehind = errors.New("quasar: snapshot is below this node's height")
+
+// errDiverged marks an entry the node did not apply because its state differs
+// from its leader's and a snapshot is on the way.
+var errDiverged = errors.New("quasar: state diverged from the leader; resyncing")
 
 // peerSlots holds the in-flight budgets for one peer: data for log replication
 // (Propose, Finalized), control for everything else, so a replication backlog
@@ -292,6 +292,12 @@ type Quasar struct {
 	closed           atomic.Bool
 	haltedFlag       atomic.Bool
 	snapBuilding     atomic.Bool
+
+	// diverged is set when this node's state hash differs from its leader's at
+	// the same height. Until a snapshot replaces the state the node applies no
+	// entry, so its height stays put for the snapshot to reach, serves no read
+	// and stands for no election.
+	diverged atomic.Bool
 
 	// slots is built once in New and read-only afterwards.
 	slots map[string]*peerSlots
@@ -671,7 +677,7 @@ func (e *Quasar) Status() StatusSnapshot {
 		Threshold:     e.threshold,
 		QuorumHealthy: healthy,
 		Lag:           lag,
-		Ready:         healthy && lag <= readyLagBound && boot && !halted && len(legacy) == 0 && !undriven,
+		Ready:         healthy && lag <= readyLagBound && boot && !halted && len(legacy) == 0 && !undriven && !e.diverged.Load(),
 		Halted:        halted,
 		Empty:         !boot,
 		LegacyPeers:   legacy,
@@ -1291,6 +1297,9 @@ func (e *Quasar) applyCommitted(entry CommittedEntry, isLeader bool) ([]Result, 
 	if e.halted() {
 		return nil, entry, false, ErrHalted
 	}
+	if !isLeader && e.diverged.Load() {
+		return nil, entry, false, errDiverged
+	}
 	e.mu.RLock()
 	curH := e.height
 	curHash := e.lastHash
@@ -1341,6 +1350,7 @@ func (e *Quasar) applyCommitted(entry CommittedEntry, isLeader bool) ([]Result, 
 	var stateMismatch bool
 	if !isLeader && entry.StateHash != ([32]byte{}) && entry.StateHash != postHash {
 		stateMismatch = true
+		e.diverged.Store(true)
 		e.logger.Error("quasar node state hash divergence detected on apply; triggering fail-closed resync",
 			"node_id", e.cfg.NodeID,
 			"height", entry.Height,
@@ -1834,6 +1844,10 @@ func (e *Quasar) handleZAPFinalized(_ context.Context, from string, msg *zap.Mes
 	case entry.Height <= curH:
 		e.finMu.Unlock()
 		return encodeZAPRaw(ZAPOpFinalized, encodeFinalizedAck(&finalizedAck{OK: true, Height: curH}))
+	case e.diverged.Load():
+		e.finMu.Unlock()
+		go func(pid string) { _ = e.SyncFromPeer(e.ctx, pid) }(from)
+		return encodeZAPRaw(ZAPOpFinalized, encodeFinalizedAck(&finalizedAck{OK: false, Height: curH, Err: "resyncing"}))
 	case entry.Height > max(curH, tail)+1:
 		e.finMu.Unlock()
 		go func(pid string) { _ = e.SyncFromPeer(e.ctx, pid) }(from)
@@ -2250,7 +2264,7 @@ func (e *Quasar) handleZAPHeartbeat(_ context.Context, from string, msg *zap.Mes
 	e.mu.Unlock()
 	e.promiseMu.Unlock()
 
-	if req.Height > max(curH, queued) {
+	if req.Height > max(curH, queued) || e.diverged.Load() {
 		go func(pid string) { _ = e.SyncFromPeer(e.ctx, pid) }(from)
 	} else if req.Height == curH && req.StateHash != ([32]byte{}) && req.StateHash != localSH {
 		e.logger.Error("quasar node heartbeat state hash mismatch; triggering fail-closed snapshot resync",
@@ -2259,6 +2273,7 @@ func (e *Quasar) handleZAPHeartbeat(_ context.Context, from string, msg *zap.Mes
 			"leader_state_hash", hex.EncodeToString(req.StateHash[:]),
 			"local_state_hash", hex.EncodeToString(localSH[:]),
 		)
+		e.diverged.Store(true)
 		go func(pid string) { _ = e.syncFromPeerForce(e.ctx, pid) }(from)
 	}
 	return encodeZAPRaw(ZAPOpHeartbeat, encodeHeartbeatResp(&heartbeatResp{
@@ -2302,6 +2317,11 @@ func (e *Quasar) handleZAPReadIndex(_ context.Context, _ string, _ *zap.Message)
 func (e *Quasar) EnsureLinearizableRead(ctx context.Context) error {
 	if e.closed.Load() {
 		return ErrClosed
+	}
+	// A member whose state differs from its leader's serves no read until a
+	// snapshot has replaced it.
+	if e.diverged.Load() {
+		return ErrQuorumLost
 	}
 	e.mu.RLock()
 	lid := e.leaderID
@@ -2367,6 +2387,9 @@ func (e *Quasar) EnsureLinearizableRead(ctx context.Context) error {
 			if curH == targetH && targetSH != ([32]byte{}) && curSH != targetSH {
 				if serr := e.syncFromPeerForce(ctx, lid); serr != nil {
 					return serr
+				}
+				if e.diverged.Load() {
+					return ErrQuorumLost
 				}
 				continue
 			}
@@ -2593,6 +2616,9 @@ func (e *Quasar) tryElect(ctx context.Context) error {
 	if e.halted() {
 		return ErrHalted
 	}
+	if e.diverged.Load() {
+		return ErrQuorumLost
+	}
 	e.mu.Lock()
 	e.nextElection = time.Now().Add(e.cfg.ElectionTimeout)
 	boot := e.bootstrappedLocked()
@@ -2773,7 +2799,10 @@ func (e *Quasar) SyncFromPeer(ctx context.Context, peerID string) error {
 	return e.syncFromPeerInternal(ctx, peerID, false)
 }
 
+// syncFromPeerForce replaces this node's state with a snapshot from peerID. It
+// is for a node whose state hash differs from the peer's at the same height.
 func (e *Quasar) syncFromPeerForce(ctx context.Context, peerID string) error {
+	e.diverged.Store(true)
 	return e.syncFromPeerInternal(ctx, peerID, true)
 }
 
@@ -2787,7 +2816,8 @@ func (e *Quasar) syncFromPeerInternal(ctx context.Context, peerID string, forceS
 	defer e.syncInFlight.Store(false)
 
 	start := time.Now()
-	refused := 0
+	// A diverged node applies nothing, so only a snapshot can heal it.
+	forceSnapshot = forceSnapshot || e.diverged.Load()
 	for {
 		e.mu.RLock()
 		fromH := e.height
@@ -2857,21 +2887,20 @@ func (e *Quasar) syncFromPeerInternal(ctx context.Context, peerID string, forceS
 			}
 
 			e.applyMu.Lock()
-			// Entries applied while the snapshot downloaded may have taken this
-			// node to or past it; installing it would drop them, and a member
-			// that dropped entries it signed can lose a committed write.
+			// Installing a snapshot below this node's height would drop entries
+			// it has signed, and a member that dropped entries it signed can lose
+			// a committed write. A diverged node applies nothing while it
+			// resyncs, so its height cannot pass the snapshot it asked for; any
+			// other node may have passed one while it downloaded, and asks again.
 			e.mu.RLock()
 			ownH := e.height
 			e.mu.RUnlock()
-			if resp.SnapHeight < ownH || (resp.SnapHeight == ownH && !forceSnapshot) {
+			if forceSnapshot && resp.SnapHeight < ownH {
 				e.applyMu.Unlock()
-				// A forced resync asks the peer for a fresh snapshot, and gives
-				// up after a few: the next heartbeat that still disagrees asks again.
-				if forceSnapshot {
-					if refused++; refused >= maxForcedRefusals {
-						return fmt.Errorf("%w: %s offers height %d, this node is at %d", errSnapshotBehind, peerID, resp.SnapHeight, ownH)
-					}
-				}
+				return fmt.Errorf("%w: %s offers height %d, this node is at %d", errSnapshotBehind, peerID, resp.SnapHeight, ownH)
+			}
+			if !forceSnapshot && resp.SnapHeight <= ownH {
+				e.applyMu.Unlock()
 				continue
 			}
 			restoredSH, rerr := e.sm.Restore(buf)
@@ -2934,6 +2963,7 @@ func (e *Quasar) syncFromPeerInternal(ctx context.Context, peerID string, forceS
 			e.notifyHeightLocked()
 			e.mu.Unlock()
 			e.promiseMu.Unlock()
+			e.diverged.Store(false)
 			e.applyMu.Unlock()
 
 			forceSnapshot = false

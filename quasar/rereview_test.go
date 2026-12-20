@@ -555,3 +555,74 @@ func TestLeadershipEndsWhenTheTermMoves(t *testing.T) {
 		}
 	}
 }
+
+// Under a steady stream of writes a diverged member still heals. It applies
+// nothing while it resyncs, so the snapshot it asks for is never below its own
+// height, and until it has healed it answers no read and reports not ready.
+func TestForcedResyncConvergesUnderWrites(t *testing.T) {
+	r := newRig(t, 3)
+	r.startAll()
+	lead := r.leader(10 * time.Second)
+	li := r.index(lead)
+	for i := 0; i < 3000; i += 100 {
+		batch := make([][]byte, 100)
+		for j := range batch {
+			batch[j] = encodeKVPayload(fmt.Sprintf("pre%05d", i+j), make([]byte, 256))
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_, _ = lead.SubmitBatch(ctx, batch)
+		cancel()
+	}
+	r.converge(15 * time.Second)
+
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			_, _ = lead.Submit(ctx, encodeKVPayload(fmt.Sprintf("w%d", i%500), []byte("v")))
+			cancel()
+			time.Sleep(3 * time.Millisecond)
+		}
+	}()
+
+	fi := (li + 1) % 3
+	f, sm := r.ms[fi].eng, r.ms[fi].sm
+	sm.Apply(Entry{Payload: encodeKVPayload("poison", []byte("1"))})
+	f.RefreshStateHash()
+
+	healed := false
+	served := false
+	end := time.Now().Add(30 * time.Second)
+	for time.Now().Before(end) {
+		before := f.diverged.Load()
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		err := f.EnsureLinearizableRead(ctx)
+		cancel()
+		if before && f.diverged.Load() && (err == nil || f.Status().Ready) {
+			served = true
+		}
+		if _, p := sm.Get("poison"); !p {
+			healed = true
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	close(stop)
+	<-done
+	if served {
+		t.Fatal("a diverged member answered a linearizable read or reported ready")
+	}
+	if !healed {
+		t.Fatalf("diverged member never healed in 30s under a steady write rate (restores=%v, leader height=%d)", sm.restores(), lead.Status().Height)
+	}
+	if f.diverged.Load() {
+		t.Fatal("member healed but is still marked diverged")
+	}
+}
