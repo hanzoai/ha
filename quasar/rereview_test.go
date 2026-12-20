@@ -295,3 +295,157 @@ func TestForwardToUnreachableLeaderIsNotUnknown(t *testing.T) {
 		t.Fatalf("forward to a stopped leader: %v, want a plain error", err)
 	}
 }
+
+// putKeys commits each key and waits until the live members agree.
+func (r *rig) putKeys(keys ...string) {
+	r.t.Helper()
+	for _, k := range keys {
+		r.put(k, 10*time.Second)
+	}
+	r.converge(10 * time.Second)
+}
+
+// staleSnapshot makes the leader hold a snapshot of its current state that its
+// sync handler still counts as fresh, and returns its height.
+func staleSnapshot(t *testing.T, lead *Quasar) uint64 {
+	t.Helper()
+	lead.buildSnapshotAsync()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		lead.cachedSnapMu.Lock()
+		h := lead.latestSnapHeight
+		lead.cachedSnapMu.Unlock()
+		if h > 0 {
+			return h
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("leader never cached a snapshot")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func freshenSnapshot(lead *Quasar, h uint64) {
+	lead.cachedSnapMu.Lock()
+	lead.cachedSnaps[h].createdAt = time.Now()
+	lead.cachedSnapMu.Unlock()
+}
+
+// A forced resync asks for the leader's snapshot at or above the height the
+// member holds. The leader's cached snapshot of an older state is not served;
+// a new one is built.
+func TestSyncServesNoCachedSnapshotBelowRequester(t *testing.T) {
+	r := newRig(t, 3)
+	r.startAll()
+	lead := r.leader(10 * time.Second)
+	r.putKeys("base")
+	old := staleSnapshot(t, lead)
+	r.putKeys("k1", "k2")
+	freshenSnapshot(lead, old)
+	h := lead.Status().Height
+	if h <= old {
+		t.Fatalf("leader height %d did not pass its cached snapshot at %d", h, old)
+	}
+
+	ask := func() syncResp {
+		resp, err := lead.handleZAPSyncReq(context.Background(), "q-x", mustMsg(t, ZAPOpSyncReq, encodeSyncReq(&syncReq{FromHeight: h, ForceSnapshot: true})))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return decodeResp(t, resp, decodeSyncResp)
+	}
+	if got := ask(); !got.Building {
+		t.Fatalf("leader answered a request at height %d with its cached snapshot at %d (building=%v)", h, got.SnapHeight, got.Building)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		got := ask()
+		if !got.Building {
+			if got.SnapHeight < h {
+				t.Fatalf("leader served a snapshot at %d to a requester at %d", got.SnapHeight, h)
+			}
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("leader never built a fresh snapshot")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// A member whose state hash disagrees with the leader's heals from a snapshot
+// at or above its own height. It never installs the leader's older cached one:
+// that would drop entries the member has signed.
+func TestForcedResyncNeverInstallsBelowOwnHeight(t *testing.T) {
+	r := newRig(t, 3)
+	r.startAll()
+	lead := r.leader(10 * time.Second)
+	li := r.index(lead)
+	r.putKeys("base")
+	old := staleSnapshot(t, lead)
+	r.putKeys("k1", "k2", "k3")
+	freshenSnapshot(lead, old)
+
+	fi := (li + 1) % 3
+	f, sm := r.ms[fi].eng, r.ms[fi].sm
+	if f.Status().Height <= old {
+		t.Fatalf("follower height %d did not pass the cached snapshot at %d", f.Status().Height, old)
+	}
+	sm.Apply(Entry{Payload: encodeKVPayload("poison", []byte("1"))})
+	f.RefreshStateHash()
+
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		_, poisoned := sm.Get("poison")
+		if !poisoned && f.Status().StateHash == lead.Status().StateHash {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("follower did not heal its diverged state")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	got := sm.restores()
+	if len(got) == 0 {
+		t.Fatal("follower healed without installing a snapshot")
+	}
+	for _, n := range got {
+		if n < 4 {
+			t.Fatalf("follower installed a snapshot of %d keys while it held 4 and had signed them", n)
+		}
+	}
+}
+
+// A forced resync refuses a peer's snapshot below the member's own height and
+// leaves the member as it was.
+func TestForcedResyncRefusesPeerBelowOwnHeight(t *testing.T) {
+	r := newRig(t, 3)
+	r.startAll()
+	lead := r.leader(10 * time.Second)
+	li := r.index(lead)
+	r.putKeys("base", "k1", "k2")
+
+	fi, gi := (li+1)%3, (li+2)%3
+	f, g := r.ms[fi].eng, r.ms[gi].eng
+	// g is a peer that is two entries behind f and does not catch up.
+	g.syncInFlight.Store(true)
+	g.mu.Lock()
+	g.height -= 2
+	g.mu.Unlock()
+
+	height, restored := f.Status().Height, r.ms[fi].sm.restores()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if err := f.syncFromPeerForce(ctx, r.ms[gi].id); !errors.Is(err, errSnapshotBehind) {
+		t.Fatalf("forced resync from a peer two entries behind: err=%v, want errSnapshotBehind", err)
+	}
+	if got := f.Status().Height; got != height {
+		t.Fatalf("member height moved from %d to %d", height, got)
+	}
+	if got := r.ms[fi].sm.restores(); len(got) != len(restored) {
+		t.Fatalf("member installed a snapshot it refused: %v -> %v", restored, got)
+	}
+	if f.halted() {
+		t.Fatal("refusing a snapshot halted the member")
+	}
+}

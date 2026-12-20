@@ -29,6 +29,7 @@ type kvSM struct {
 	mu        sync.RWMutex
 	kv        map[string][]byte
 	stateHash [32]byte
+	restored  []int // key count of every snapshot installed
 }
 
 func newKVSM() *kvSM {
@@ -39,6 +40,12 @@ func (m *kvSM) StateHash() [32]byte {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	return m.stateHash
+}
+
+func (m *kvSM) restores() []int {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return append([]int(nil), m.restored...)
 }
 
 func (m *kvSM) Get(k string) ([]byte, bool) {
@@ -121,6 +128,7 @@ func (m *kvSM) Restore(data []byte) ([32]byte, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.kv = make(map[string][]byte, n)
+	m.restored = append(m.restored, int(n))
 	var acc [32]byte
 	for i := uint32(0); i < n; i++ {
 		k, err := r.str()

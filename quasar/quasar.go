@@ -77,6 +77,14 @@ var errNotSent = errors.New("quasar: request not sent")
 
 var errPeerBusy = fmt.Errorf("%w: peer has too many calls in flight", errNotSent)
 
+// maxForcedRefusals bounds how many snapshots a forced resync refuses, each
+// because the node moved past it while it downloaded, before it gives up.
+const maxForcedRefusals = 3
+
+// errSnapshotBehind marks a snapshot the node refused to install because it is
+// below the node's own height.
+var errSnapshotBehind = errors.New("quasar: snapshot is below this node's height")
+
 // peerSlots holds the in-flight budgets for one peer: data for log replication
 // (Propose, Finalized), control for everything else, so a replication backlog
 // never starves heartbeats and votes.
@@ -1915,13 +1923,20 @@ func (e *Quasar) handleZAPSyncReq(_ context.Context, from string, msg *zap.Messa
 	// seconds, so it runs off this connection's dispatch loop (which also
 	// carries heartbeats and votes); the requester asks again until it is built.
 	var meta *SnapshotMeta
+	e.mu.RLock()
+	behind := e.height < req.FromHeight
+	e.mu.RUnlock()
 	e.cachedSnapMu.Lock()
 	if req.SnapOffset > 0 && req.SnapHeight > 0 {
 		if ce, ok := e.cachedSnaps[req.SnapHeight]; ok {
 			meta = &ce.meta
 		}
 	} else if req.SnapOffset == 0 && e.latestSnapHeight > 0 {
-		if ce, ok := e.cachedSnaps[e.latestSnapHeight]; ok && time.Since(ce.createdAt) <= 15*time.Second {
+		// A snapshot below the requester's own height would take it backwards,
+		// so a cached one is served only at or above that height; below it, a
+		// fresh one is built. When this node is itself below the requester no
+		// fresh one can do better, and the requester decides.
+		if ce, ok := e.cachedSnaps[e.latestSnapHeight]; ok && time.Since(ce.createdAt) <= 15*time.Second && (ce.meta.LastHeight >= req.FromHeight || behind) {
 			meta = &ce.meta
 		}
 	}
@@ -2775,6 +2790,7 @@ func (e *Quasar) syncFromPeerInternal(ctx context.Context, peerID string, forceS
 	defer e.syncInFlight.Store(false)
 
 	start := time.Now()
+	refused := 0
 	for {
 		e.mu.RLock()
 		fromH := e.height
@@ -2807,6 +2823,9 @@ func (e *Quasar) syncFromPeerInternal(ctx context.Context, peerID string, forceS
 			continue
 		}
 
+		if resp.NeedSnapshot && forceSnapshot && resp.SnapHeight > 0 && resp.SnapHeight < fromH {
+			return fmt.Errorf("%w: %s offers height %d, this node is at %d", errSnapshotBehind, peerID, resp.SnapHeight, fromH)
+		}
 		if resp.NeedSnapshot && (resp.SnapHeight > fromH || (forceSnapshot && resp.SnapHeight > 0)) {
 			pinnedHeight := resp.SnapHeight
 			buf := make([]byte, 0, resp.SnapTotal)
@@ -2841,6 +2860,23 @@ func (e *Quasar) syncFromPeerInternal(ctx context.Context, peerID string, forceS
 			}
 
 			e.applyMu.Lock()
+			// Entries applied while the snapshot downloaded may have taken this
+			// node to or past it; installing it would drop them, and a member
+			// that dropped entries it signed can lose a committed write.
+			e.mu.RLock()
+			ownH := e.height
+			e.mu.RUnlock()
+			if resp.SnapHeight < ownH || (resp.SnapHeight == ownH && !forceSnapshot) {
+				e.applyMu.Unlock()
+				// A forced resync asks the peer for a fresh snapshot, and gives
+				// up after a few: the next heartbeat that still disagrees asks again.
+				if forceSnapshot {
+					if refused++; refused >= maxForcedRefusals {
+						return fmt.Errorf("%w: %s offers height %d, this node is at %d", errSnapshotBehind, peerID, resp.SnapHeight, ownH)
+					}
+				}
+				continue
+			}
 			restoredSH, rerr := e.sm.Restore(buf)
 			if rerr != nil {
 				e.applyMu.Unlock()
