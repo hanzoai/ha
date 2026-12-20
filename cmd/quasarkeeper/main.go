@@ -23,6 +23,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"sort"
 	"strings"
 	"syscall"
@@ -46,6 +47,11 @@ func main() {
 	runServer(os.Args[1:])
 }
 
+const (
+	defaultPQTLSPath       = "/etc/hanzo/pq-zap-tls"
+	defaultPQTLSServerName = "hanzo-pq-zap.internal"
+)
+
 func runServer(args []string) {
 	fs := flag.NewFlagSet("quasarkeeper", flag.ExitOnError)
 	var (
@@ -56,31 +62,36 @@ func runServer(args []string) {
 		peersSpec     = fs.String("peers", envOr("QUASAR_KEEPER_PEERS", ""), "comma-separated id=host:port list of all Quasar validators")
 		dataDir       = fs.String("data-dir", envOr("QUASAR_KEEPER_DATA_DIR", ""), "directory for WAL and gzipped snapshot persistence")
 		importFile    = fs.String("import-snapshot", envOr("QUASAR_KEEPER_IMPORT_SNAPSHOT", ""), "optional JSON znode snapshot file to seed on cold start")
-		certFile      = fs.String("tls-cert", envOr("QUASAR_KEEPER_TLS_CERT", ""), "ML-DSA-65 leaf cert PEM for Pure-PQ mTLS ZAP")
-		keyFile       = fs.String("tls-key", envOr("QUASAR_KEEPER_TLS_KEY", ""), "ML-DSA-65 leaf key PEM for Pure-PQ mTLS ZAP")
-		caFile        = fs.String("tls-ca", envOr("QUASAR_KEEPER_TLS_CA", ""), "ML-DSA-65 CA bundle PEM for Pure-PQ mTLS ZAP")
-		tlsServerName = fs.String("tls-server-name", envOr("QUASAR_KEEPER_TLS_SERVER_NAME", "hanzo-pq-zap.internal"), "TLS ServerName verified on peer ML-DSA-65 certificates")
+		certFile      = fs.String("tls-cert", envOr("QUASAR_KEEPER_TLS_CERT", ""), "ML-DSA-65 leaf cert PEM for Pure-PQ mTLS ZAP (defaults to /etc/hanzo/pq-zap-tls/tls.crt when mounted)")
+		keyFile       = fs.String("tls-key", envOr("QUASAR_KEEPER_TLS_KEY", ""), "ML-DSA-65 leaf key PEM for Pure-PQ mTLS ZAP (defaults to /etc/hanzo/pq-zap-tls/tls.key when mounted)")
+		caFile        = fs.String("tls-ca", envOr("QUASAR_KEEPER_TLS_CA", ""), "ML-DSA-65 CA bundle PEM for Pure-PQ mTLS ZAP (defaults to /etc/hanzo/pq-zap-tls/ca.crt when mounted)")
+		tlsServerName = fs.String("tls-server-name", envOr("QUASAR_KEEPER_TLS_SERVER_NAME", defaultPQTLSServerName), "TLS ServerName verified on peer ML-DSA-65 certificates")
 		seedFile      = fs.String("cluster-seed-file", envOr("QUASAR_KEEPER_CLUSTER_SEED_FILE", ""), "file whose SHA-256 derives deterministic BLS+ML-DSA-65 validator keys (defaults to --tls-key)")
-		purePQ        = fs.Bool("pure-pq", envOr("QUASAR_KEEPER_PURE_PQ", "true") != "false", "require Pure-PQ mTLS 1.3 (ML-KEM-1024 + ML-DSA-65) on ZAP")
 	)
 	_ = fs.Parse(args)
 
 	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
+
+	resolvedCert, resolvedKey, resolvedCA := resolveTLSPaths(*certFile, *keyFile, *caFile, envOr("HANZO_PQ_TLS_DIR", defaultPQTLSPath))
 
 	var (
 		tlsCfg      *tls.Config
 		clusterSeed []byte
 		err         error
 	)
-	if *certFile != "" && *keyFile != "" && *caFile != "" {
-		tlsCfg, err = loadPurePQTLS(*certFile, *keyFile, *caFile, *tlsServerName)
+	if resolvedCert != "" || resolvedKey != "" || resolvedCA != "" {
+		if resolvedCert == "" || resolvedKey == "" || resolvedCA == "" {
+			logger.Error("incomplete Pure-PQ TLS configuration: tls-cert, tls-key, and tls-ca are all required")
+			os.Exit(1)
+		}
+		tlsCfg, err = loadPurePQTLS(resolvedCert, resolvedKey, resolvedCA, *tlsServerName)
 		if err != nil {
 			logger.Error("load Pure-PQ TLS failed", "err", err)
 			os.Exit(1)
 		}
 		sf := *seedFile
 		if sf == "" {
-			sf = *keyFile
+			sf = resolvedKey
 		}
 		rawSeed, rerr := os.ReadFile(sf)
 		if rerr != nil {
@@ -89,7 +100,7 @@ func runServer(args []string) {
 		}
 		sum := sha256.Sum256(rawSeed)
 		clusterSeed = sum[:]
-	} else if *purePQ {
+	} else {
 		pki, err := quasarkeeper.GeneratePurePQClusterPKI([]string{*nodeID}, "")
 		if err != nil {
 			logger.Error("generate ephemeral Pure-PQ PKI failed", "err", err)
@@ -158,7 +169,7 @@ func runServer(args []string) {
 			Keys:              localKeys,
 			Validators:        validators,
 			TLSConfig:         tlsCfg,
-			PurePQ:            *purePQ,
+			PurePQ:            true,
 			DataDir:           *dataDir,
 			HeartbeatInterval: 200 * time.Millisecond,
 			ElectionTimeout:   1500 * time.Millisecond,
@@ -284,7 +295,7 @@ func runServer(args []string) {
 		"zap_addr", *zapAddr,
 		"http_addr", *httpAddr,
 		"validators", len(validators),
-		"pure_pq", *purePQ,
+		"pure_pq", true,
 		"consensus", "Quasar(BLS-12-381+ML-DSA-65)",
 	)
 
@@ -404,6 +415,31 @@ func envOr(key, fallback string) string {
 		return v
 	}
 	return fallback
+}
+
+func resolveTLSPaths(certFile, keyFile, caFile, tlsDir string) (cert, key, ca string) {
+	cert = strings.TrimSpace(certFile)
+	key = strings.TrimSpace(keyFile)
+	ca = strings.TrimSpace(caFile)
+	if cert != "" || key != "" || ca != "" {
+		return cert, key, ca
+	}
+	tlsDir = strings.TrimSpace(tlsDir)
+	if tlsDir == "" {
+		return "", "", ""
+	}
+	c := filepath.Join(tlsDir, "tls.crt")
+	k := filepath.Join(tlsDir, "tls.key")
+	a := filepath.Join(tlsDir, "ca.crt")
+	if fileExists(c) && fileExists(k) && fileExists(a) {
+		return c, k, a
+	}
+	return "", "", ""
+}
+
+func fileExists(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && !info.IsDir()
 }
 
 func loadPurePQTLS(certFile, keyFile, caFile, serverName string) (*tls.Config, error) {
