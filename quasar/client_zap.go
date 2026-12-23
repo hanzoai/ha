@@ -17,6 +17,8 @@ import (
 	"time"
 
 	"lux.network/zap"
+
+	"hanzo.ai/ha/transport"
 )
 
 // Native pipelined Pure-PQ ZAP client/server opcodes (0x39-0x3D).
@@ -380,7 +382,6 @@ type ZAPClientConfig struct {
 	ClientID   string
 	TargetAddr string
 	TLSConfig  *tls.Config
-	PurePQ     bool
 	Logger     *slog.Logger
 }
 
@@ -388,7 +389,7 @@ type ZAPClientConfig struct {
 // WatchStream traffic over ONE persistent Pure-PQ mTLS 1.3 ZAP connection.
 type ZAPClient struct {
 	zapNode *zap.Node
-	peerID  string
+	peerID  atomic.Pointer[string]
 	nextReq atomic.Uint64
 	pendMu  sync.Mutex
 	pending map[uint64]chan ClientApplyResponse
@@ -405,7 +406,7 @@ func DialZAPClient(cfg ZAPClientConfig) (*ZAPClient, error) {
 	if cfg.TargetAddr == "" {
 		return nil, errors.New("quasar: TargetAddr is required")
 	}
-	tlsCfg, err := transportTLS(cfg.TLSConfig, false)
+	tlsCfg, err := transport.Mutual(cfg.TLSConfig, false)
 	if err != nil {
 		return nil, err
 	}
@@ -425,7 +426,10 @@ func DialZAPClient(cfg ZAPClientConfig) (*ZAPClient, error) {
 		TLS:         tlsCfg,
 		Logger:      cfg.Logger,
 	})
-	c.zapNode.Handle(ZAPOpClientApplyReply, func(_ context.Context, _ string, msg *zap.Message) (*zap.Message, error) {
+	c.zapNode.Handle(ZAPOpClientApplyReply, func(_ context.Context, from string, msg *zap.Message) (*zap.Message, error) {
+		if peer := c.peerID.Load(); peer == nil || from != *peer {
+			return nil, ErrCertInvalid
+		}
 		raw, err := decodeZAPRaw(msg)
 		if err != nil {
 			return nil, nil
@@ -448,7 +452,10 @@ func DialZAPClient(cfg ZAPClientConfig) (*ZAPClient, error) {
 		}
 		return nil, nil
 	})
-	c.zapNode.Handle(ZAPOpClientWatchEvent, func(_ context.Context, _ string, msg *zap.Message) (*zap.Message, error) {
+	c.zapNode.Handle(ZAPOpClientWatchEvent, func(_ context.Context, from string, msg *zap.Message) (*zap.Message, error) {
+		if peer := c.peerID.Load(); peer == nil || from != *peer {
+			return nil, ErrCertInvalid
+		}
 		raw, err := decodeZAPRaw(msg)
 		if err != nil {
 			return nil, nil
@@ -472,7 +479,7 @@ func DialZAPClient(cfg ZAPClientConfig) (*ZAPClient, error) {
 		c.zapNode.Stop()
 		return nil, fmt.Errorf("quasar: dial %s: %w", cfg.TargetAddr, err)
 	}
-	c.peerID = peerID
+	c.peerID.Store(&peerID)
 	return c, nil
 }
 
@@ -512,7 +519,7 @@ func (c *ZAPClient) ApplyBatch(ctx context.Context, payloads [][]byte, includeCe
 	if err != nil {
 		return ClientApplyResponse{}, err
 	}
-	ackMsg, err := c.zapNode.Call(ctx, c.peerID, reqMsg)
+	ackMsg, err := c.zapNode.Call(ctx, *c.peerID.Load(), reqMsg)
 	if err != nil {
 		return ClientApplyResponse{}, err
 	}
@@ -553,7 +560,7 @@ func (c *ZAPClient) ReadLinearizable(ctx context.Context, query []byte) (ClientR
 	if err != nil {
 		return ClientReadResponse{}, err
 	}
-	respMsg, err := c.zapNode.Call(ctx, c.peerID, reqMsg)
+	respMsg, err := c.zapNode.Call(ctx, *c.peerID.Load(), reqMsg)
 	if err != nil {
 		return ClientReadResponse{}, err
 	}
@@ -579,7 +586,7 @@ func (c *ZAPClient) WatchStream(ctx context.Context) (<-chan WatchEvent, error) 
 	if err != nil {
 		return nil, err
 	}
-	respMsg, err := c.zapNode.Call(ctx, c.peerID, reqMsg)
+	respMsg, err := c.zapNode.Call(ctx, *c.peerID.Load(), reqMsg)
 	if err != nil {
 		return nil, err
 	}

@@ -209,7 +209,6 @@ func startThreeNodeEngineCluster(
 			Validators:        vals,
 			StateMachine:      sm,
 			TLSConfig:         tlsCfg,
-			PurePQ:            true,
 			DataDir:           dir,
 			HeartbeatInterval: 80 * time.Millisecond,
 			ElectionTimeout:   400 * time.Millisecond,
@@ -462,7 +461,6 @@ func TestNativePipelinedPurePQZAPClient(t *testing.T) {
 			Validators:        vals,
 			StateMachine:      newKVSM(),
 			TLSConfig:         tlsCfg,
-			PurePQ:            true,
 			HeartbeatInterval: 80 * time.Millisecond,
 			ElectionTimeout:   400 * time.Millisecond,
 			Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
@@ -503,7 +501,6 @@ func TestNativePipelinedPurePQZAPClient(t *testing.T) {
 		ClientID:   "client-0",
 		TargetAddr: addrs[leaderIdx],
 		TLSConfig:  cliTLS,
-		PurePQ:     true,
 		Logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})
 	if err != nil {

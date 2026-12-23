@@ -6,6 +6,7 @@
 package quasar
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/json"
@@ -22,8 +23,9 @@ import (
 type leaseOpKind uint8
 
 const (
-	leaseOpCreate leaseOpKind = 1
-	leaseOpCAS    leaseOpKind = 2
+	// Distinct operation numbers prevent earlier servers from applying v4 requests.
+	leaseOpCreate leaseOpKind = 0x41
+	leaseOpCAS    leaseOpKind = 0x42
 )
 
 type leaseMutation struct {
@@ -34,6 +36,7 @@ type leaseMutation struct {
 }
 
 type leaseReply struct {
+	Version uint8        `json:"version"`
 	OK      bool         `json:"ok"`
 	Record  lease.Record `json:"record"`
 	ErrCode string       `json:"err_code,omitempty"`
@@ -120,7 +123,7 @@ func (m *LeaseStateMachine) applyOneLocked(payload []byte) Result {
 	if err := json.Unmarshal(payload, &mut); err != nil {
 		return encodeLeaseReply(leaseReply{ErrCode: "invalid", ErrMsg: err.Error()})
 	}
-	if mut.Key == "" || (mut.Next.Key != "" && mut.Next.Key != mut.Key) {
+	if mut.Key == "" || !utf8.ValidString(mut.Key) || mut.Key[0] == 0 || (mut.Next.Key != "" && mut.Next.Key != mut.Key) {
 		return encodeLeaseReply(leaseReply{ErrCode: "invalid", ErrMsg: "lease key mismatch"})
 	}
 	if mut.Next.Epoch == 0 || mut.Next.Node == "" {
@@ -227,6 +230,7 @@ func (m *LeaseStateMachine) Restore(data []byte) ([32]byte, error) {
 }
 
 func encodeLeaseReply(rep leaseReply) Result {
+	rep.Version = certificateVersion
 	raw, _ := json.Marshal(rep)
 	return Result{Data: raw}
 }
@@ -281,13 +285,16 @@ func (c *ZAPClient) Leases() *LeaseStore {
 
 // Get performs a linearizable Quasar ReadIndex barrier and returns the current lease record.
 func (s *LeaseStore) Get(ctx context.Context, key string) (lease.Record, error) {
+	if key == "" || !utf8.ValidString(key) || key[0] == 0 {
+		return lease.Record{}, errors.New("quasar: invalid lease key")
+	}
 	if s.client != nil {
 		out, err := s.client.ReadLinearizable(ctx, []byte(key))
 		if err != nil {
 			return lease.Record{}, fmt.Errorf("%w: read: %w", lease.ErrQuorumLost, err)
 		}
 		var result leaseRead
-		if json.Unmarshal(out.Data, &result) != nil || result.Version != certificateVersion ||
+		if !decodeLease(out.Data, &result) || result.Version != certificateVersion ||
 			result.Key != key || !validRecord(key, result.Record) {
 			return lease.Record{}, fmt.Errorf("%w: invalid lease response", lease.ErrQuorumLost)
 		}
@@ -314,6 +321,9 @@ func (s *LeaseStore) CompareAndSwap(ctx context.Context, key string, expectedMod
 }
 
 func (s *LeaseStore) submit(ctx context.Context, mut leaseMutation) (bool, lease.Record, error) {
+	if !utf8.ValidString(mut.Key) || !utf8.ValidString(mut.Next.Key) || !utf8.ValidString(mut.Next.Addr) || !utf8.ValidString(mut.Next.Node) || !utf8.ValidString(mut.Next.Payload) {
+		return false, lease.Record{}, errors.New("quasar: invalid lease encoding")
+	}
 	raw, err := json.Marshal(mut)
 	if err != nil {
 		return false, lease.Record{}, err
@@ -326,11 +336,11 @@ func (s *LeaseStore) submit(ctx context.Context, mut leaseMutation) (bool, lease
 		return false, lease.Record{}, err
 	}
 	var rep leaseReply
-	if res.Err != "" || json.Unmarshal(res.Data, &rep) != nil || !validRecord(mut.Key, rep.Record) {
+	if res.Err != "" || !decodeLease(res.Data, &rep) || rep.Version != certificateVersion || !validRecord(mut.Key, rep.Record) {
 		return false, lease.Record{}, fmt.Errorf("%w: invalid lease update", lease.ErrQuorumLost)
 	}
-	if rep.OK && (!rep.Record.Exists || rep.Record.Lease.Node != mut.Next.Node ||
-		rep.Record.Lease.Epoch != mut.Next.Epoch || rep.Record.ModRev <= mut.ExpectedModRev) {
+	if rep.OK && (!rep.Record.Exists || rep.Record.ModRev <= mut.ExpectedModRev || rep.ErrCode != "" ||
+		!sameLease(mut, rep.Record.Lease)) {
 		return false, lease.Record{}, fmt.Errorf("%w: lease acknowledgement mismatch", lease.ErrQuorumLost)
 	}
 	switch rep.ErrCode {
@@ -345,9 +355,26 @@ func (s *LeaseStore) submit(ctx context.Context, mut leaseMutation) (bool, lease
 	}
 }
 
+// Empty records require an explicit negative reply. A missing field must
+// never trigger creation of a second writer after an incompatible upgrade.
+func decodeLease(data []byte, reply any) bool {
+	if err := json.Unmarshal(data, reply); err != nil {
+		return false
+	}
+	full, err := json.Marshal(reply)
+	return err == nil && bytes.Equal(data, full)
+}
+
+func sameLease(mut leaseMutation, got lease.WriterLease) bool {
+	mut.Next.Key = mut.Key
+	want, err := json.Marshal(mut.Next)
+	actual, other := json.Marshal(got)
+	return err == nil && other == nil && bytes.Equal(want, actual)
+}
+
 func validRecord(key string, r lease.Record) bool {
 	if !r.Exists {
-		return r.ModRev == 0 && r.Lease.Key == "" && r.Lease.Epoch == 0
+		return r == (lease.Record{})
 	}
 	return r.ModRev > 0 && r.Lease.Key == key && r.Lease.Epoch > 0 && r.Lease.Node != ""
 }

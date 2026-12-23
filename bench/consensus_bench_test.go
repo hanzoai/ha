@@ -333,7 +333,6 @@ func startNativeQuasarCluster(tb testing.TB, walDir bool) ([]*quasar.Quasar, []*
 			Validators:        vals,
 			StateMachine:      sms[i],
 			TLSConfig:         tlsCfg,
-			PurePQ:            true,
 			DataDir:           dir,
 			HeartbeatInterval: 80 * time.Millisecond,
 			ElectionTimeout:   350 * time.Millisecond,
@@ -406,7 +405,6 @@ func startRaftOverQuasarCluster(tb testing.TB, walDir bool) ([]*qraft.Node, []*q
 				Keys:              kps[i],
 				Validators:        vals,
 				TLSConfig:         tlsCfg,
-				PurePQ:            true,
 				DataDir:           dir,
 				HeartbeatInterval: 80 * time.Millisecond,
 				ElectionTimeout:   350 * time.Millisecond,
@@ -477,7 +475,6 @@ func startZKOverQuasarCluster(tb testing.TB, walDir bool) []*quasarkeeper.Server
 				Keys:              kps[i],
 				Validators:        vals,
 				TLSConfig:         tlsCfg,
-				PurePQ:            true,
 				DataDir:           dir,
 				HeartbeatInterval: 80 * time.Millisecond,
 				ElectionTimeout:   350 * time.Millisecond,
@@ -796,7 +793,6 @@ func BenchmarkWrite_Batch1_NativePipelinedZAP(b *testing.B) {
 		ClientID:   "cli-leader",
 		TargetAddr: addrs[leaderIdx],
 		TLSConfig:  cliTLS,
-		PurePQ:     true,
 		Logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})
 	if err != nil {
@@ -826,7 +822,6 @@ func BenchmarkWrite_Batch16_NativePipelinedZAP(b *testing.B) {
 		ClientID:   "cli-leader",
 		TargetAddr: addrs[leaderIdx],
 		TLSConfig:  cliTLS,
-		PurePQ:     true,
 		Logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})
 	if err != nil {
@@ -859,7 +854,6 @@ func BenchmarkWrite_Batch64_NativePipelinedZAP(b *testing.B) {
 		ClientID:   "cli-leader",
 		TargetAddr: addrs[leaderIdx],
 		TLSConfig:  cliTLS,
-		PurePQ:     true,
 		Logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})
 	if err != nil {
@@ -1103,7 +1097,6 @@ func BenchmarkLinearizableRead_Follower_NativePipelinedZAP(b *testing.B) {
 		ClientID:   "cli-follower",
 		TargetAddr: addrs[followerIdx],
 		TLSConfig:  cliTLS,
-		PurePQ:     true,
 		Logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})
 	if err != nil {
@@ -1380,7 +1373,6 @@ func TestFullBenchmarkReport(t *testing.T) {
 			ClientID:   "cli-leader",
 			TargetAddr: addrs[leaderIdx],
 			TLSConfig:  lTLS,
-			PurePQ:     true,
 			Logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
 		})
 		if err != nil {
@@ -1391,7 +1383,6 @@ func TestFullBenchmarkReport(t *testing.T) {
 			ClientID:   "cli-follower",
 			TargetAddr: addrs[followerIdx],
 			TLSConfig:  fTLS,
-			PurePQ:     true,
 			Logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
 		})
 		if err != nil {

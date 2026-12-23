@@ -5,15 +5,16 @@ package quasar
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"testing"
 	"time"
 
-	"hanzo.ai/ha/kine"
 	"hanzo.ai/ha/lease"
 	"hanzo.ai/ha/quasarha"
 	"hanzo.ai/ha/topology"
+	"hanzo.ai/ha/transport"
 )
 
 func TestZAPSQLLease(t *testing.T) {
@@ -114,7 +115,7 @@ func TestZAPSQLLease(t *testing.T) {
 }
 
 func TestQuasarIdentity(t *testing.T) {
-	if _, err := DialZAPClient(ZAPClientConfig{TargetAddr: "127.0.0.1:1"}); !errors.Is(err, kine.ErrPQConfigRequired) {
+	if _, err := DialZAPClient(ZAPClientConfig{TargetAddr: "127.0.0.1:1"}); !errors.Is(err, transport.ErrPQConfigRequired) {
 		t.Fatalf("client with no identity: %v", err)
 	}
 	var validators []ValidatorIdentity
@@ -132,7 +133,7 @@ func TestQuasarIdentity(t *testing.T) {
 		validators = append(validators, kp.Identity())
 	}
 	cfg := Config{NodeID: ids[0], Keys: local, Validators: validators, Domain: quasarha.DomainDataSQL, StateMachine: NewLeaseStateMachine()}
-	if _, err := New(cfg); !errors.Is(err, kine.ErrPQConfigRequired) {
+	if _, err := New(cfg); !errors.Is(err, transport.ErrPQConfigRequired) {
 		t.Fatalf("server with no identity: %v", err)
 	}
 	pki, err := GeneratePurePQClusterPKI(ids, "")
@@ -157,5 +158,55 @@ func TestQuasarIdentity(t *testing.T) {
 	validators[1].MLDSAPubKey = validators[0].MLDSAPubKey
 	if _, err := New(cfg); err == nil {
 		t.Fatal("one key counted as two voters")
+	}
+}
+
+func TestLeaseReply(t *testing.T) {
+	for _, body := range []string{
+		`{"version":4,"key":"sql"}`,
+		`{"version":4,"key":"sql","record":null}`,
+		`{"version":4,"key":"sql","record":{}}`,
+	} {
+		var result leaseRead
+		if decodeLease([]byte(body), &result) {
+			t.Fatal("incomplete lease reply accepted")
+		}
+	}
+	sm := NewLeaseStateMachine()
+	next := lease.WriterLease{Key: "sql", Node: "writer", Epoch: 1}
+	request := leaseMutation{Op: 1, Key: next.Key, Next: next}
+	body, err := json.Marshal(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, _ := sm.Apply(Entry{Payload: body})
+	var reply leaseReply
+	if !decodeLease(res.Data, &reply) || reply.ErrCode != "invalid" || sm.GetLocal(next.Key).Exists {
+		t.Fatal("accepted obsolete mutation")
+	}
+	next.ExpiresAt = time.Now().Add(time.Minute)
+	if sameLease(request, next) {
+		t.Fatal("accepted a changed lease deadline")
+	}
+}
+
+func TestValidatorKeyIsolation(t *testing.T) {
+	a, err := GenerateValidatorKeyPair("a", reservePort(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := GenerateValidatorKeyPair("b", reservePort(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	roster := []ValidatorIdentity{a.Identity(), b.Identity()}
+	if _, err := LoadValidator("a", a.MLDSAPriv.Bytes(), roster); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadValidator("a", b.MLDSAPriv.Bytes(), roster); err == nil {
+		t.Fatal("wrong validator's key accepted")
+	}
+	if _, err := LoadValidator("a", a.MLDSAPriv.Bytes(), append(roster, a.Identity())); err == nil {
+		t.Fatal("ambiguous voter accepted")
 	}
 }

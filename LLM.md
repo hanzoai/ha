@@ -8,6 +8,10 @@ Quasar v4 requires ML-DSA-65 quorum votes and verified mutual TLS over ZAP.
 The snapshot and journal formats are versioned. A pre-v4 store must stay
 offline until an authorized migration verifies its history. A SQL writer
 uses the shared lease domain over ZAP and refuses stale or unavailable reads.
+KMS mounts a distinct signing key for each voter in `/etc/hanzo/quasar/validator.key`.
+Only the public `validators.json` roster is shared. Transport identities live
+in `/etc/hanzo/pq-zap-tls/`. SQL imports `quasar` directly. The Kubernetes
+adapter uses the same mutual TLS policy and stays outside that dependency tree.
 
 ## Non-Negotiable Architecture Rules
 

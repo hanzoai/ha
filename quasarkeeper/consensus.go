@@ -46,11 +46,6 @@ type (
 	CommittedEntry    = quasar.CommittedEntry
 )
 
-// DeriveValidatorKeyPair delegates deterministic ML-DSA-65 key derivation to quasar.
-func DeriveValidatorKeyPair(clusterSeed []byte, nodeID, zapAddr string) (*ValidatorKeyPair, error) {
-	return quasar.DeriveValidatorKeyPair(clusterSeed, nodeID, zapAddr)
-}
-
 // GenerateValidatorKeyPair delegates fresh ML-DSA-65 key generation to quasar.
 func GenerateValidatorKeyPair(nodeID, zapAddr string) (*ValidatorKeyPair, error) {
 	return quasar.GenerateValidatorKeyPair(nodeID, zapAddr)
@@ -64,7 +59,6 @@ type EngineConfig struct {
 	Keys              *ValidatorKeyPair
 	Validators        []ValidatorIdentity
 	TLSConfig         *tls.Config
-	PurePQ            bool
 	DataDir           string
 	HeartbeatInterval time.Duration
 	ElectionTimeout   time.Duration
@@ -244,7 +238,6 @@ func NewEngine(cfg EngineConfig) (*Engine, error) {
 		Validators:        cfg.Validators,
 		StateMachine:      sm,
 		TLSConfig:         cfg.TLSConfig,
-		PurePQ:            cfg.PurePQ,
 		DataDir:           cfg.DataDir,
 		HeartbeatInterval: cfg.HeartbeatInterval,
 		ElectionTimeout:   cfg.ElectionTimeout,

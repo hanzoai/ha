@@ -28,6 +28,7 @@ import (
 
 	"hanzo.ai/ha"
 	"hanzo.ai/ha/lease"
+	"hanzo.ai/ha/transport"
 )
 
 // fakeKineClient simulates hanzoai/kine's etcd v3 KV.Txn ModRevision CAS semantics in-memory.
@@ -141,12 +142,7 @@ func (t *fakeTxn) Commit() (*clientv3.TxnResponse, error) {
 
 func TestKineStoreCreateCASAndElectorIntegration(t *testing.T) {
 	fk := newFakeKineClient()
-	store := NewStore(Config{
-		Endpoints: []string{"127.0.0.1:2379"},
-		Dial: func([]string, time.Duration) (KVClient, error) {
-			return fk, nil
-		},
-	})
+	store := &Store{client: fk, rpcTimeout: defaultRPCTimeout}
 	defer store.Close()
 
 	ctx := context.Background()
@@ -222,9 +218,10 @@ func TestKineStoreGetRotatesPastStalledEndpoint(t *testing.T) {
 	}
 	raw, _ := json.Marshal(wl)
 	var dialed [][]string
-	st := NewStore(Config{
-		Endpoints: []string{"127.0.0.1:2379", "10.0.0.19:2379", "10.0.0.57:2379"},
-		Dial: func(endpoints []string, dt time.Duration) (KVClient, error) {
+	st := &Store{
+		endpoints:  []string{"127.0.0.1:2379", "10.0.0.19:2379", "10.0.0.57:2379"},
+		rpcTimeout: defaultRPCTimeout,
+		dialFn: func(endpoints []string, dt time.Duration) (KVClient, error) {
 			cp := append([]string(nil), endpoints...)
 			dialed = append(dialed, cp)
 			return &failoverKVClient{
@@ -233,7 +230,7 @@ func TestKineStoreGetRotatesPastStalledEndpoint(t *testing.T) {
 				val:      raw,
 			}, nil
 		},
-	})
+	}
 	rec, err := st.Get(context.Background(), "/hanzo/ha/pg/writer")
 	if err != nil {
 		t.Fatalf("expected failover to healthy peer on Get, got err: %v", err)
@@ -255,9 +252,9 @@ func TestKineStoreGetRotatesPastStalledEndpoint(t *testing.T) {
 
 func TestPQTLSConfigPinningAndImmutability(t *testing.T) {
 	// nil base produces valid PQ-pinned TLS 1.3 config offering MLKEM1024 only.
-	nilPinned := PQTLSConfig(nil)
+	nilPinned := transport.TLS(nil)
 	if nilPinned == nil {
-		t.Fatal("PQTLSConfig(nil) returned nil")
+		t.Fatal("transport.TLS(nil) returned nil")
 	}
 	if nilPinned.MinVersion != tls.VersionTLS13 {
 		t.Fatalf("MinVersion = %#x, want TLS 1.3 (%#x)", nilPinned.MinVersion, tls.VersionTLS13)
@@ -266,7 +263,7 @@ func TestPQTLSConfigPinningAndImmutability(t *testing.T) {
 		t.Fatalf("CurvePreferences = %v, want [%v]", nilPinned.CurvePreferences, tls.MLKEM1024)
 	}
 	if nilPinned.VerifyConnection == nil {
-		t.Fatal("PQTLSConfig(nil) did not attach VerifyConnection curve guard")
+		t.Fatal("transport.TLS(nil) did not attach VerifyConnection curve guard")
 	}
 
 	// Non-nil base is cloned and upgraded without mutating caller's config,
@@ -282,7 +279,7 @@ func TestPQTLSConfigPinningAndImmutability(t *testing.T) {
 			return callerErr
 		},
 	}
-	pinned := PQTLSConfig(base)
+	pinned := transport.TLS(base)
 	if pinned.ServerName != "kine.hanzo.internal" {
 		t.Fatalf("ServerName = %q, want kine.hanzo.internal", pinned.ServerName)
 	}
@@ -313,7 +310,7 @@ func TestPQTLSConfigPinningAndImmutability(t *testing.T) {
 			Version: tls.VersionTLS13,
 			CurveID: disallowed,
 		})
-		if !errors.Is(err, ErrNonPQCurve) {
+		if !errors.Is(err, transport.ErrNonPQCurve) {
 			t.Fatalf("PQTLSConfig.VerifyConnection(%v) = %v, want ErrNonPQCurve", disallowed, err)
 		}
 		if callerVerifyCalled {
@@ -330,38 +327,16 @@ func TestPQTLSConfigPinningAndImmutability(t *testing.T) {
 		t.Fatalf("PQTLSConfig.VerifyConnection(MLKEM1024) did not chain caller hook: called=%t err=%v", callerVerifyCalled, err)
 	}
 
-	// Store wraps cfg.TLSConfig with PQTLSConfig automatically.
-	st := NewStore(Config{
-		Endpoints: []string{"127.0.0.1:2379"},
-		TLSConfig: base,
-		RequirePQ: true,
-	})
+	workload, cert := makeSelfSignedMLDSA65Cert(t, base.ServerName)
+	base.Certificates = []tls.Certificate{workload}
+	base.RootCAs = x509.NewCertPool()
+	base.RootCAs.AddCert(cert)
+	st := NewStore(Config{Endpoints: []string{"127.0.0.1:2379"}, TLSConfig: base})
 	defer st.Close()
-	gotTLS := st.TLSConfig()
-	if gotTLS == nil {
-		t.Fatal("Store.TLSConfig() returned nil")
-	}
-	if gotTLS.MinVersion != tls.VersionTLS13 ||
-		len(gotTLS.CurvePreferences) != 1 ||
-		gotTLS.CurvePreferences[0] != tls.MLKEM1024 {
-		t.Fatalf("Store TLSConfig not PQ-pinned: min=%#x curves=%v", gotTLS.MinVersion, gotTLS.CurvePreferences)
-	}
-
-	// Store with PurePQ=true wraps cfg.TLSConfig with PurePQTLSConfig (MLKEM1024 only).
-	pureSt := NewStore(Config{
-		Endpoints: []string{"127.0.0.1:2379"},
-		TLSConfig: base,
-		PurePQ:    true,
-	})
-	defer pureSt.Close()
-	gotPure := pureSt.TLSConfig()
-	if gotPure == nil {
-		t.Fatal("Store(PurePQ).TLSConfig() returned nil")
-	}
-	if gotPure.MinVersion != tls.VersionTLS13 ||
-		len(gotPure.CurvePreferences) != 1 ||
-		gotPure.CurvePreferences[0] != tls.MLKEM1024 {
-		t.Fatalf("Store(PurePQ) TLSConfig not pure-PQ pinned: min=%#x curves=%v", gotPure.MinVersion, gotPure.CurvePreferences)
+	got := st.TLSConfig()
+	if got == nil || got.MinVersion != tls.VersionTLS13 || len(got.CurvePreferences) != 1 ||
+		got.CurvePreferences[0] != tls.MLKEM1024 || !got.SessionTicketsDisabled {
+		t.Fatal("Kine did not apply the HA transport policy")
 	}
 }
 
@@ -493,12 +468,12 @@ func TestPurePQTLSConfigMLKEM1024AndMLDSA65(t *testing.T) {
 	mldsaClientCAs.AddCert(cliMLDSACert)
 
 	// 1. Pure PQ mTLS handshake (MLKEM1024 + ML-DSA-65 on both sides) MUST succeed.
-	serverPure := PurePQTLSConfig(&tls.Config{
+	serverPure := transport.TLS(&tls.Config{
 		Certificates: []tls.Certificate{srvMLDSA},
 		ClientAuth:   tls.RequireAndVerifyClientCert,
 		ClientCAs:    mldsaClientCAs,
 	})
-	clientPure := PurePQTLSConfig(&tls.Config{
+	clientPure := transport.TLS(&tls.Config{
 		ServerName:   "kine-server.hanzo.internal",
 		Certificates: []tls.Certificate{cliMLDSA},
 		RootCAs:      mldsaRoots,
@@ -538,19 +513,19 @@ func TestPurePQTLSConfigMLKEM1024AndMLDSA65(t *testing.T) {
 		CurvePreferences: []tls.CurveID{tls.MLKEM1024},
 		Certificates:     []tls.Certificate{srvECDSA},
 	}
-	cliPureAgainstECDSA := PurePQTLSConfig(&tls.Config{
+	cliPureAgainstECDSA := transport.TLS(&tls.Config{
 		ServerName: "kine-ecdsa.hanzo.internal",
 		RootCAs:    ecdsaRoots,
 	})
 	_, cliErr, _ = runTLSHandshakePair(t, srvECDSACfg, cliPureAgainstECDSA)
-	if !errors.Is(cliErr, ErrNonPQCertificate) {
+	if !errors.Is(cliErr, transport.ErrNonPQCertificate) {
 		t.Fatalf("PurePQTLSConfig client accepted ECDSA P-256 server cert: got %v, want ErrNonPQCertificate", cliErr)
 	}
 
 	// 3. PurePQTLSConfig mTLS server MUST REJECT ECDSA P-256 client cert even over MLKEM1024.
 	mixedClientCAs := x509.NewCertPool()
 	mixedClientCAs.AddCert(cliECDSACert)
-	srvPureMTLS := PurePQTLSConfig(&tls.Config{
+	srvPureMTLS := transport.TLS(&tls.Config{
 		Certificates: []tls.Certificate{srvMLDSA},
 		ClientAuth:   tls.RequireAndVerifyClientCert,
 		ClientCAs:    mixedClientCAs,
@@ -563,7 +538,7 @@ func TestPurePQTLSConfigMLKEM1024AndMLDSA65(t *testing.T) {
 		RootCAs:          mldsaRoots,
 	}
 	_, _, srvErr = runTLSHandshakePair(t, srvPureMTLS, cliECDSACfg)
-	if !errors.Is(srvErr, ErrNonPQCertificate) {
+	if !errors.Is(srvErr, transport.ErrNonPQCertificate) {
 		t.Fatalf("PurePQTLSConfig server accepted ECDSA P-256 client cert: got %v, want ErrNonPQCertificate", srvErr)
 	}
 
@@ -574,7 +549,7 @@ func TestPurePQTLSConfigMLKEM1024AndMLDSA65(t *testing.T) {
 			CurvePreferences: []tls.CurveID{curve},
 			Certificates:     []tls.Certificate{srvMLDSA},
 		}
-		cliPureOnly := PurePQTLSConfig(&tls.Config{
+		cliPureOnly := transport.TLS(&tls.Config{
 			ServerName: "kine-server.hanzo.internal",
 			RootCAs:    mldsaRoots,
 		})
@@ -587,28 +562,11 @@ func TestPurePQTLSConfigMLKEM1024AndMLDSA65(t *testing.T) {
 			Version:          tls.VersionTLS13,
 			CurveID:          curve,
 			PeerCertificates: []*x509.Certificate{srvMLDSACert},
-		}); !errors.Is(err, ErrNonPQCurve) {
+		}); !errors.Is(err, transport.ErrNonPQCurve) {
 			t.Fatalf("PurePQTLSConfig.VerifyConnection(%v) = %v, want ErrNonPQCurve", curve, err)
 		}
 	}
 
-	// 5. PQTLSConfig interoperates with PurePQTLSConfig over MLKEM1024 and
-	// negotiates MLKEM1024 with PQTLSConfig peers.
-	pqServer := PQTLSConfig(&tls.Config{Certificates: []tls.Certificate{srvMLDSA}})
-	pqClient := PQTLSConfig(&tls.Config{
-		ServerName: "kine-server.hanzo.internal",
-		RootCAs:    mldsaRoots,
-	})
-	pureSrvNoMTLS := PurePQTLSConfig(&tls.Config{Certificates: []tls.Certificate{srvMLDSA}})
-	interopState, ce, se := runTLSHandshakePair(t, pureSrvNoMTLS, pqClient.Clone())
-	if ce != nil || se != nil || interopState.CurveID != tls.MLKEM1024 {
-		t.Fatalf("PQTLSConfig client <-> PurePQTLSConfig server did not negotiate MLKEM1024: curve=%v ce=%v se=%v",
-			interopState.CurveID, ce, se)
-	}
-	pqState, ce, se := runTLSHandshakePair(t, pqServer, pqClient)
-	if ce != nil || se != nil || pqState.CurveID != tls.MLKEM1024 {
-		t.Fatalf("PQTLSConfig negotiated unexpected curve=%v ce=%v se=%v", pqState.CurveID, ce, se)
-	}
 }
 
 // PQTLSConfig accepts a peer offering MLKEM1024 and refuses a peer offering only
@@ -619,10 +577,10 @@ func TestPQTLSConfigRefusesHybridAndClassicalPeers(t *testing.T) {
 	roots.AddCert(srvLeaf)
 
 	pqServer := func() *tls.Config {
-		return PQTLSConfig(&tls.Config{Certificates: []tls.Certificate{srvCert}})
+		return transport.TLS(&tls.Config{Certificates: []tls.Certificate{srvCert}})
 	}
 	pqClient := func() *tls.Config {
-		return PQTLSConfig(&tls.Config{ServerName: "kine-server.hanzo.internal", RootCAs: roots})
+		return transport.TLS(&tls.Config{ServerName: "kine-server.hanzo.internal", RootCAs: roots})
 	}
 	peerServer := func(curve tls.CurveID) *tls.Config {
 		return &tls.Config{
@@ -660,10 +618,9 @@ func TestPQTLSConfigRefusesHybridAndClassicalPeers(t *testing.T) {
 	}
 }
 
-func TestKineStoreRequirePQFailsClosedWithoutTLSConfig(t *testing.T) {
+func TestKineStoreFailsClosedWithoutTLSConfig(t *testing.T) {
 	st := NewStore(Config{
 		Endpoints: []string{"127.0.0.1:2379", "10.0.0.19:2379"},
-		RequirePQ: true,
 	})
 	defer st.Close()
 
@@ -675,37 +632,13 @@ func TestKineStoreRequirePQFailsClosedWithoutTLSConfig(t *testing.T) {
 		Epoch: 1,
 	}
 
-	if _, err := st.Get(ctx, wl.Key); !errors.Is(err, ErrPQConfigRequired) {
-		t.Fatalf("Get with RequirePQ and nil TLSConfig: got %v, want ErrPQConfigRequired", err)
+	if _, err := st.Get(ctx, wl.Key); !errors.Is(err, transport.ErrPQConfigRequired) {
+		t.Fatalf("Get with nil TLSConfig: got %v, want ErrPQConfigRequired", err)
 	}
-	if _, _, err := st.Create(ctx, wl.Key, wl); !errors.Is(err, ErrPQConfigRequired) {
-		t.Fatalf("Create with RequirePQ and nil TLSConfig: got %v, want ErrPQConfigRequired", err)
+	if _, _, err := st.Create(ctx, wl.Key, wl); !errors.Is(err, transport.ErrPQConfigRequired) {
+		t.Fatalf("Create with nil TLSConfig: got %v, want ErrPQConfigRequired", err)
 	}
-	if _, _, err := st.CompareAndSwap(ctx, wl.Key, 1, wl); !errors.Is(err, ErrPQConfigRequired) {
-		t.Fatalf("CompareAndSwap with RequirePQ and nil TLSConfig: got %v, want ErrPQConfigRequired", err)
-	}
-
-	// PurePQ=true without TLSConfig MUST also fail closed with ErrPQConfigRequired.
-	pureNil := NewStore(Config{
-		Endpoints: []string{"127.0.0.1:2379"},
-		PurePQ:    true,
-	})
-	defer pureNil.Close()
-	if _, err := pureNil.Get(ctx, wl.Key); !errors.Is(err, ErrPQConfigRequired) {
-		t.Fatalf("Get with PurePQ and nil TLSConfig: got %v, want ErrPQConfigRequired", err)
-	}
-
-	// Custom Dial override remains permitted even when RequirePQ is true and TLSConfig is nil.
-	fk := newFakeKineClient()
-	custom := NewStore(Config{
-		Endpoints: []string{"127.0.0.1:2379"},
-		RequirePQ: true,
-		Dial: func([]string, time.Duration) (KVClient, error) {
-			return fk, nil
-		},
-	})
-	defer custom.Close()
-	if rec, err := custom.Get(ctx, wl.Key); err != nil || rec.Exists {
-		t.Fatalf("custom Dial with RequirePQ failed: rec=%+v err=%v", rec, err)
+	if _, _, err := st.CompareAndSwap(ctx, wl.Key, 1, wl); !errors.Is(err, transport.ErrPQConfigRequired) {
+		t.Fatalf("CompareAndSwap with nil TLSConfig: got %v, want ErrPQConfigRequired", err)
 	}
 }

@@ -136,7 +136,6 @@ func TestRaftDropInAdaptorThreeNodeFailoverAndSnapshot(t *testing.T) {
 				Keys:              kps[i],
 				Validators:        vals,
 				TLSConfig:         tlsCfg,
-				PurePQ:            true,
 				DataDir:           t.TempDir(),
 				HeartbeatInterval: 80 * time.Millisecond,
 				ElectionTimeout:   350 * time.Millisecond,

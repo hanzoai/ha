@@ -45,12 +45,7 @@ func makeBenchKineQuasarAuth(b *testing.B) *quasarha.Authority {
 func makeBenchKineStore(b *testing.B) *Store {
 	b.Helper()
 	fk := newFakeKineClient()
-	st := NewStore(Config{
-		Endpoints: []string{"127.0.0.1:2379"},
-		Dial: func([]string, time.Duration) (KVClient, error) {
-			return fk, nil
-		},
-	})
+	st := &Store{client: fk, rpcTimeout: defaultRPCTimeout}
 	b.Cleanup(st.Close)
 	return st
 }

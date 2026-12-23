@@ -12,7 +12,6 @@ package main
 import (
 	"compress/gzip"
 	"context"
-	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
@@ -23,13 +22,13 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
-	"sort"
 	"strings"
 	"syscall"
 	"time"
 
-	"hanzo.ai/ha/kine"
+	"hanzo.ai/ha/quasar"
 	"hanzo.ai/ha/quasarkeeper"
+	"hanzo.ai/ha/transport"
 )
 
 func main() {
@@ -49,104 +48,46 @@ func main() {
 func runServer(args []string) {
 	fs := flag.NewFlagSet("quasarkeeper", flag.ExitOnError)
 	var (
-		nodeID        = fs.String("id", envOr("QUASAR_KEEPER_NODE_ID", envOr("POD_NAME", "quasarkeeper-0")), "unique validator node ID")
-		clientAddr    = fs.String("client-addr", envOr("QUASAR_KEEPER_CLIENT_ADDR", ":9181"), "ZooKeeper/ClickHouse Keeper TCP listen address")
-		zapAddr       = fs.String("zap-addr", envOr("QUASAR_KEEPER_ZAP_ADDR", ":9234"), "Quasar Pure-PQ ZAP P2P listen address")
-		httpAddr      = fs.String("http-addr", envOr("QUASAR_KEEPER_HTTP_ADDR", ":8080"), "internal health/admin HTTP listen address")
-		peersSpec     = fs.String("peers", envOr("QUASAR_KEEPER_PEERS", ""), "comma-separated id=host:port list of all Quasar validators")
-		dataDir       = fs.String("data-dir", envOr("QUASAR_KEEPER_DATA_DIR", ""), "directory for WAL and gzipped snapshot persistence")
-		importFile    = fs.String("import-snapshot", envOr("QUASAR_KEEPER_IMPORT_SNAPSHOT", ""), "optional JSON znode snapshot file to seed on cold start")
-		certFile      = fs.String("tls-cert", envOr("QUASAR_KEEPER_TLS_CERT", ""), "ML-DSA-65 leaf cert PEM for Pure-PQ mTLS ZAP")
-		keyFile       = fs.String("tls-key", envOr("QUASAR_KEEPER_TLS_KEY", ""), "ML-DSA-65 leaf key PEM for Pure-PQ mTLS ZAP")
-		caFile        = fs.String("tls-ca", envOr("QUASAR_KEEPER_TLS_CA", ""), "ML-DSA-65 CA bundle PEM for Pure-PQ mTLS ZAP")
-		tlsServerName = fs.String("tls-server-name", envOr("QUASAR_KEEPER_TLS_SERVER_NAME", "hanzo-pq-zap.internal"), "TLS ServerName verified on peer ML-DSA-65 certificates")
-		seedFile      = fs.String("cluster-seed-file", envOr("QUASAR_KEEPER_CLUSTER_SEED_FILE", ""), "file whose SHA-256 derives deterministic ML-DSA-65 validator keys (defaults to --tls-key)")
-		purePQ        = fs.Bool("pure-pq", envOr("QUASAR_KEEPER_PURE_PQ", "true") != "false", "require Pure-PQ mTLS 1.3 (ML-KEM-1024 + ML-DSA-65) on ZAP")
+		nodeID     = fs.String("id", "", "validator ID (defaults to hostname)")
+		clientAddr = fs.String("client-addr", "127.0.0.1:9181", "local Keeper socket")
+		zapAddr    = fs.String("zap-addr", ":9234", "Quasar ZAP listen address")
+		httpAddr   = fs.String("http-addr", "127.0.0.1:8080", "local health socket")
+		dataDir    = fs.String("data-dir", "/var/lib/hanzo/quasarkeeper", "WAL and snapshots")
+		importFile = fs.String("import-snapshot", "", "initial snapshot for an empty store")
 	)
 	_ = fs.Parse(args)
 
 	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
 
-	var (
-		tlsCfg      *tls.Config
-		clusterSeed []byte
-		err         error
-	)
-	if *certFile != "" && *keyFile != "" && *caFile != "" {
-		tlsCfg, err = loadPurePQTLS(*certFile, *keyFile, *caFile, *tlsServerName)
+	if *nodeID == "" {
+		name, err := os.Hostname()
 		if err != nil {
-			logger.Error("load Pure-PQ TLS failed", "err", err)
+			logger.Error("validator name unavailable", "err", err)
 			os.Exit(1)
 		}
-		sf := *seedFile
-		if sf == "" {
-			sf = *keyFile
-		}
-		rawSeed, rerr := os.ReadFile(sf)
-		if rerr != nil {
-			logger.Error("read cluster seed file failed", "path", sf, "err", rerr)
-			os.Exit(1)
-		}
-		sum := sha256.Sum256(rawSeed)
-		clusterSeed = sum[:]
-	} else if *purePQ {
-		pki, err := quasarkeeper.GeneratePurePQClusterPKI([]string{*nodeID}, "")
-		if err != nil {
-			logger.Error("generate ephemeral Pure-PQ PKI failed", "err", err)
-			os.Exit(1)
-		}
-		tlsCfg, err = pki.NodeTLSConfig(*nodeID)
-		if err != nil {
-			logger.Error("build Pure-PQ TLS config failed", "err", err)
-			os.Exit(1)
-		}
+		*nodeID = name
 	}
-	if s := strings.TrimSpace(os.Getenv("QUASAR_KEEPER_CLUSTER_SEED")); s != "" {
-		sum := sha256.Sum256([]byte(s))
-		clusterSeed = sum[:]
+	tlsCfg, err := loadPurePQTLS("/etc/hanzo/pq-zap-tls/tls.crt", "/etc/hanzo/pq-zap-tls/tls.key", "/etc/hanzo/pq-zap-tls/ca.crt", "hanzo-pq-zap.internal")
+	if err != nil {
+		logger.Error("load ZAP identity", "err", err)
+		os.Exit(1)
 	}
-
-	peers := parsePeers(*peersSpec)
-	var (
-		localKeys  *quasarkeeper.ValidatorKeyPair
-		validators []quasarkeeper.ValidatorIdentity
-	)
-	if len(peers) > 0 {
-		if len(clusterSeed) == 0 {
-			logger.Error("multi-node --peers requires Pure-PQ TLS key or QUASAR_KEEPER_CLUSTER_SEED for deterministic validator identity")
-			os.Exit(1)
-		}
-		ids := make([]string, 0, len(peers))
-		for id := range peers {
-			ids = append(ids, id)
-		}
-		sort.Strings(ids)
-		for _, id := range ids {
-			kp, derr := quasarkeeper.DeriveValidatorKeyPair(clusterSeed, id, peers[id])
-			if derr != nil {
-				logger.Error("derive validator keys failed", "id", id, "err", derr)
-				os.Exit(1)
-			}
-			validators = append(validators, kp.Identity())
-			if id == *nodeID {
-				localKeys = kp
-			}
-		}
-		if localKeys == nil {
-			logger.Error("local node ID not found in --peers", "id", *nodeID, "peers", *peersSpec)
-			os.Exit(1)
-		}
-	} else {
-		if len(clusterSeed) > 0 {
-			localKeys, err = quasarkeeper.DeriveValidatorKeyPair(clusterSeed, *nodeID, *zapAddr)
-		} else {
-			localKeys, err = quasarkeeper.GenerateValidatorKeyPair(*nodeID, *zapAddr)
-		}
-		if err != nil {
-			logger.Error("init validator keys failed", "err", err)
-			os.Exit(1)
-		}
-		validators = []quasarkeeper.ValidatorIdentity{localKeys.Identity()}
+	roster, err := os.ReadFile("/etc/hanzo/quasar/validators.json")
+	var validators []quasar.ValidatorIdentity
+	if err != nil || json.Unmarshal(roster, &validators) != nil || len(validators) < 3 {
+		logger.Error("missing or invalid Quasar validator roster")
+		os.Exit(1)
+	}
+	secret, err := os.ReadFile("/etc/hanzo/quasar/validator.key")
+	if err != nil {
+		logger.Error("local validator key unavailable", "err", err)
+		os.Exit(1)
+	}
+	localKeys, err := quasar.LoadValidator(*nodeID, secret, validators)
+	clear(secret)
+	if err != nil {
+		logger.Error("load local validator", "err", err)
+		os.Exit(1)
 	}
 
 	srv, err := quasarkeeper.NewServer(quasarkeeper.ServerConfig{
@@ -158,7 +99,6 @@ func runServer(args []string) {
 			Keys:              localKeys,
 			Validators:        validators,
 			TLSConfig:         tlsCfg,
-			PurePQ:            *purePQ,
 			DataDir:           *dataDir,
 			HeartbeatInterval: 200 * time.Millisecond,
 			ElectionTimeout:   1500 * time.Millisecond,
@@ -284,7 +224,7 @@ func runServer(args []string) {
 		"zap_addr", *zapAddr,
 		"http_addr", *httpAddr,
 		"validators", len(validators),
-		"pure_pq", *purePQ,
+		"pure_pq", true,
 		"consensus", "Quasar-v4(ML-DSA-65)",
 	)
 
@@ -379,33 +319,6 @@ func runProbe(args []string) {
 	fmt.Print(out)
 }
 
-func parsePeers(spec string) map[string]string {
-	out := make(map[string]string)
-	for _, entry := range strings.Split(spec, ",") {
-		entry = strings.TrimSpace(entry)
-		if entry == "" {
-			continue
-		}
-		k, v, ok := strings.Cut(entry, "=")
-		if !ok {
-			continue
-		}
-		k = strings.TrimSpace(k)
-		v = strings.TrimSpace(v)
-		if k != "" && v != "" {
-			out[k] = v
-		}
-	}
-	return out
-}
-
-func envOr(key, fallback string) string {
-	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
-		return v
-	}
-	return fallback
-}
-
 func loadPurePQTLS(certFile, keyFile, caFile, serverName string) (*tls.Config, error) {
 	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
 	if err != nil {
@@ -419,12 +332,12 @@ func loadPurePQTLS(certFile, keyFile, caFile, serverName string) (*tls.Config, e
 	if !pool.AppendCertsFromPEM(caPEM) {
 		return nil, fmt.Errorf("no valid PEM certificates in %s", caFile)
 	}
-	return kine.PurePQTLSConfig(&tls.Config{
+	return transport.Mutual(&tls.Config{
 		ServerName:             serverName,
 		Certificates:           []tls.Certificate{cert},
 		ClientCAs:              pool,
 		RootCAs:                pool,
 		ClientAuth:             tls.RequireAndVerifyClientCert,
 		SessionTicketsDisabled: true,
-	}), nil
+	}, true)
 }

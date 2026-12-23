@@ -25,9 +25,9 @@ import (
 	"lux.network/crypto/mldsa"
 	"lux.network/zap"
 
-	"hanzo.ai/ha/kine"
 	"hanzo.ai/ha/quasarha"
 	"hanzo.ai/ha/topology"
+	"hanzo.ai/ha/transport"
 )
 
 // Quasar ZAP message opcodes (0x30 range, domain-isolated to unified Quasar).
@@ -258,7 +258,7 @@ func New(cfg Config) (*Quasar, error) {
 		cfg.Validators = []ValidatorIdentity{cfg.Keys.Identity()}
 	}
 	if (len(cfg.Validators) > 1 || cfg.ZAPAddr != "") && cfg.TLSConfig == nil {
-		return nil, kine.ErrPQConfigRequired
+		return nil, transport.ErrPQConfigRequired
 	}
 	if cfg.Domain == "" {
 		cfg.Domain = quasarha.DomainDataDatastore
@@ -390,7 +390,7 @@ func New(cfg Config) (*Quasar, error) {
 
 	var tlsCfg *tls.Config
 	if cfg.TLSConfig != nil {
-		tlsCfg, err = transportTLS(cfg.TLSConfig, true)
+		tlsCfg, err = transport.Mutual(cfg.TLSConfig, true)
 		if err != nil {
 			if wal != nil {
 				_ = wal.close()
@@ -398,7 +398,6 @@ func New(cfg Config) (*Quasar, error) {
 			return nil, err
 		}
 	}
-	cfg.PurePQ = true
 
 	ctx, cancel := context.WithCancel(context.Background())
 	e := &Quasar{
@@ -561,7 +560,7 @@ func (e *Quasar) Status() StatusSnapshot {
 		Validators:    len(e.valOrder),
 		Threshold:     e.threshold,
 		QuorumHealthy: e.quorumHealthy.Load(),
-		PurePQ:        e.cfg.PurePQ,
+		PurePQ:        e.cfg.TLSConfig != nil,
 		Crypto:        "Quasar-v4(ML-DSA-65)/ZAP-MLKEM1024",
 		Domain:        e.domain,
 		AnchorChainID: e.anchorChainID,

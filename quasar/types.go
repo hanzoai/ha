@@ -23,7 +23,6 @@ import (
 	"context"
 	stdmldsa "crypto/mldsa"
 	"crypto/rand"
-	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
@@ -37,8 +36,8 @@ import (
 
 	"lux.network/crypto/mldsa"
 
-	"hanzo.ai/ha/kine"
 	"hanzo.ai/ha/quasarha"
+	"hanzo.ai/ha/transport"
 )
 
 // HanzoNetworkChainID is the canonical EVM/Sovereign chain ID for hanzo.network
@@ -72,27 +71,31 @@ type ValidatorKeyPair struct {
 	MLDSAPub  *mldsa.PublicKey
 }
 
-// DeriveValidatorKeyPair deterministically derives a FIPS 204
-// ML-DSA-65 keypair for nodeID from a shared cluster seed so all StatefulSet
-// peers independently compute the exact same committed validator set at boot
-// and across restarts.
-func DeriveValidatorKeyPair(clusterSeed []byte, nodeID, zapAddr string) (*ValidatorKeyPair, error) {
-	if len(clusterSeed) == 0 || nodeID == "" {
-		return nil, errors.New("quasar: clusterSeed and nodeID are required")
+// LoadValidator accepts only the local signing key. The public roster is
+// provisioned separately so no voter receives another voter's private key.
+func LoadValidator(id string, raw []byte, roster []ValidatorIdentity) (*ValidatorKeyPair, error) {
+	if id == "" || len(roster) == 0 {
+		return nil, errors.New("quasar: validator identity and roster required")
 	}
-	mlIn := append([]byte("hanzo/quasarkeeper/mldsa65/v1:"+nodeID+":"), clusterSeed...)
-	mlSeed := sha256.Sum256(mlIn)
-	mlPriv, err := mldsa.GenerateKey(bytes.NewReader(mlSeed[:]), mldsa.MLDSA65)
+	key, err := mldsa.PrivateKeyFromBytes(mldsa.MLDSA65, raw)
 	if err != nil {
-		return nil, fmt.Errorf("quasar: derive ML-DSA-65 key: %w", err)
+		return nil, fmt.Errorf("quasar: ML-DSA-65 signing key: %w", err)
 	}
-	mlPub := mlPriv.Public().(*mldsa.PublicKey)
-	return &ValidatorKeyPair{
-		NodeID:    nodeID,
-		ZAPAddr:   zapAddr,
-		MLDSAPriv: mlPriv,
-		MLDSAPub:  mlPub,
-	}, nil
+	pub := key.Public().(*mldsa.PublicKey)
+	var local *ValidatorKeyPair
+	for _, v := range roster {
+		if v.NodeID != id {
+			continue
+		}
+		if local != nil || v.ZAPAddr == "" || !bytes.Equal(v.MLDSAPubKey, pub.Bytes()) {
+			return nil, errors.New("quasar: ambiguous or mismatched validator key")
+		}
+		local = &ValidatorKeyPair{NodeID: id, ZAPAddr: v.ZAPAddr, MLDSAPriv: key, MLDSAPub: pub}
+	}
+	if local == nil {
+		return nil, errors.New("quasar: local validator absent from roster")
+	}
+	return local, nil
 }
 
 // GenerateValidatorKeyPair generates fresh ML-DSA-65
@@ -118,45 +121,6 @@ func (k *ValidatorKeyPair) Identity() ValidatorIdentity {
 		ZAPAddr:     k.ZAPAddr,
 		MLDSAPubKey: append([]byte(nil), k.MLDSAPub.Bytes()...),
 	}
-}
-
-// transportTLS is shared by validators and native ZAP clients. Peers must
-// authenticate with the declared fleet PKI, including after reconnection.
-func transportTLS(base *tls.Config, server bool) (*tls.Config, error) {
-	if base == nil || base.InsecureSkipVerify || base.RootCAs == nil || len(base.Certificates) == 0 ||
-		base.GetConfigForClient != nil || base.GetCertificate != nil || base.GetClientCertificate != nil ||
-		(server && base.ClientCAs == nil) {
-		return nil, kine.ErrPQConfigRequired
-	}
-	for _, pair := range base.Certificates {
-		if len(pair.Certificate) == 0 || pair.PrivateKey == nil {
-			return nil, kine.ErrPQConfigRequired
-		}
-		leaf, err := x509.ParseCertificate(pair.Certificate[0])
-		if err != nil || !validPeer(leaf) {
-			return nil, kine.ErrNonPQCertificate
-		}
-	}
-	cfg := kine.PurePQTLSConfig(base)
-	cfg.SessionTicketsDisabled = true
-	cfg.MaxVersion = tls.VersionTLS13
-	if server {
-		cfg.ClientAuth = tls.RequireAndVerifyClientCert
-	}
-	check := cfg.VerifyConnection
-	cfg.VerifyConnection = func(cs tls.ConnectionState) error {
-		if len(cs.VerifiedChains) == 0 || len(cs.PeerCertificates) == 0 || !validPeer(cs.PeerCertificates[0]) {
-			return kine.ErrNonPQCertificate
-		}
-		return check(cs)
-	}
-	return cfg, nil
-}
-
-func validPeer(cert *x509.Certificate) bool {
-	key, ok := cert.PublicKey.(*stdmldsa.PublicKey)
-	return ok && key.Parameters() == stdmldsa.MLDSA65() &&
-		(cert.SignatureAlgorithm == x509.MLDSA65 || cert.SignatureAlgorithm == x509.MLDSA87)
 }
 
 // PurePQClusterPKI holds a 100% post-quantum FIPS 204 ML-DSA-65 CA and per-node
@@ -247,7 +211,7 @@ func GeneratePurePQClusterPKI(nodeIDs []string, dnsSuffix string) (*PurePQCluste
 }
 
 // NodeTLSConfig builds a strict Pure-PQ mTLS 1.3 *tls.Config (ML-KEM-1024 +
-// FIPS 204 ML-DSA-65) for nodeID backed by hanzo.ai/ha/kine.PurePQTLSConfig.
+// FIPS 204 ML-DSA-65) for nodeID using the HA transport policy.
 func (p *PurePQClusterPKI) NodeTLSConfig(nodeID string) (*tls.Config, error) {
 	cert, ok := p.Certs[nodeID]
 	if !ok {
@@ -261,7 +225,7 @@ func (p *PurePQClusterPKI) NodeTLSConfig(nodeID string) (*tls.Config, error) {
 		ClientAuth:             tls.RequireAndVerifyClientCert,
 		SessionTicketsDisabled: true,
 	}
-	return kine.PurePQTLSConfig(base), nil
+	return transport.Mutual(base, true)
 }
 
 // QuasarCert binds a versioned ML-DSA-65 quorum to one committed entry.
@@ -439,7 +403,6 @@ type Config struct {
 	Validators        []ValidatorIdentity
 	StateMachine      StateMachine
 	TLSConfig         *tls.Config
-	PurePQ            bool // Always enforced for network connections.
 	DataDir           string
 	HeartbeatInterval time.Duration
 	ElectionTimeout   time.Duration

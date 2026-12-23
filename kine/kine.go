@@ -15,7 +15,6 @@ package kine
 import (
 	"context"
 	"crypto/tls"
-	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -28,112 +27,8 @@ import (
 	clientv3 "go.etcd.io/etcd/client/v3"
 
 	"hanzo.ai/ha/lease"
+	"hanzo.ai/ha/transport"
 )
-
-// ErrPQConfigRequired is returned fail-closed when RequirePQ or PurePQ is
-// enabled without a TLSConfig (and without a custom Dial override), preventing
-// silent fallback to plaintext transport.
-var ErrPQConfigRequired = errors.New("kine: post-quantum TLS required (RequirePQ=true) but TLSConfig is nil (fail-closed)")
-
-// ErrNonPQCurve is returned fail-closed when a TLS connection negotiates a
-// classical or otherwise disallowed key exchange curve.
-var ErrNonPQCurve = errors.New("kine: TLS connection negotiated non-post-quantum key exchange curve")
-
-// ErrNonPQCertificate is returned fail-closed by PurePQTLSConfig when any peer
-// certificate or verified chain certificate is not FIPS 204 ML-DSA (44/65/87).
-var ErrNonPQCertificate = errors.New("kine: peer TLS certificate is not FIPS 204 ML-DSA")
-
-func isMLDSASignatureAlgorithm(alg x509.SignatureAlgorithm) bool {
-	switch alg {
-	case x509.MLDSA44, x509.MLDSA65, x509.MLDSA87:
-		return true
-	default:
-		return false
-	}
-}
-
-func verifyMLDSACert(cert *x509.Certificate) error {
-	if cert == nil {
-		return fmt.Errorf("%w: nil certificate", ErrNonPQCertificate)
-	}
-	if cert.PublicKeyAlgorithm != x509.MLDSA {
-		return fmt.Errorf("%w: subject %q uses public key algorithm %v, want ML-DSA",
-			ErrNonPQCertificate, cert.Subject.CommonName, cert.PublicKeyAlgorithm)
-	}
-	if !isMLDSASignatureAlgorithm(cert.SignatureAlgorithm) {
-		return fmt.Errorf("%w: subject %q uses signature algorithm %v, want ML-DSA-44/65/87",
-			ErrNonPQCertificate, cert.Subject.CommonName, cert.SignatureAlgorithm)
-	}
-	return nil
-}
-
-func verifyPeerCertsMLDSA(cs tls.ConnectionState) error {
-	for _, cert := range cs.PeerCertificates {
-		if err := verifyMLDSACert(cert); err != nil {
-			return err
-		}
-	}
-	for _, chain := range cs.VerifiedChains {
-		for _, cert := range chain {
-			if err := verifyMLDSACert(cert); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
-// PQTLSConfig returns a cloned *tls.Config pinned strictly to TLS 1.3 with
-// ML-KEM-1024 as the only key exchange (no hybrid, no X25519, no NIST curve).
-// It chains VerifyConnection to fail closed if any other curve is negotiated.
-func PQTLSConfig(base *tls.Config) *tls.Config {
-	var cfg *tls.Config
-	if base != nil {
-		cfg = base.Clone()
-	} else {
-		cfg = &tls.Config{}
-	}
-	cfg.MinVersion = tls.VersionTLS13
-	cfg.CurvePreferences = []tls.CurveID{tls.MLKEM1024}
-	prevVerify := cfg.VerifyConnection
-	cfg.VerifyConnection = func(cs tls.ConnectionState) error {
-		if cs.Version != tls.VersionTLS13 {
-			return fmt.Errorf("%w: TLS version %#x is not TLS 1.3", ErrNonPQCurve, cs.Version)
-		}
-		if cs.CurveID != tls.MLKEM1024 {
-			return fmt.Errorf("%w: got %v, want MLKEM1024", ErrNonPQCurve, cs.CurveID)
-		}
-		if prevVerify != nil {
-			return prevVerify(cs)
-		}
-		return nil
-	}
-	return cfg
-}
-
-// PurePQTLSConfig returns a cloned *tls.Config enforcing 100% pure
-// post-quantum TLS 1.3: PQTLSConfig (ML-KEM-1024 only) AND FIPS 204 ML-DSA
-// (ML-DSA-44/65/87) on all peer and verified-chain certificates (zero P-256,
-// zero ECDSA, zero RSA, zero Ed25519).
-func PurePQTLSConfig(base *tls.Config) *tls.Config {
-	var cfg *tls.Config
-	if base != nil {
-		cfg = base.Clone()
-	} else {
-		cfg = &tls.Config{}
-	}
-	prevVerify := cfg.VerifyConnection
-	cfg.VerifyConnection = func(cs tls.ConnectionState) error {
-		if err := verifyPeerCertsMLDSA(cs); err != nil {
-			return err
-		}
-		if prevVerify != nil {
-			return prevVerify(cs)
-		}
-		return nil
-	}
-	return PQTLSConfig(cfg)
-}
 
 const (
 	defaultDialTimeout      = 1500 * time.Millisecond
@@ -155,21 +50,7 @@ type Config struct {
 	Endpoints   []string
 	DialTimeout time.Duration
 	RPCTimeout  time.Duration
-	// TLSConfig enables TLS for etcd v3 / kine gRPC connections. Whenever non-nil,
-	// NewStore wraps it with PurePQTLSConfig (when PurePQ is true) or PQTLSConfig
-	// (TLS 1.3, ML-KEM-1024 key exchange only).
-	TLSConfig *tls.Config
-	// RequirePQ enforces fail-closed post-quantum TLS transport: when true and
-	// TLSConfig is nil (and Dial is nil), Store refuses to dial plaintext and
-	// returns ErrPQConfigRequired.
-	RequirePQ bool
-	// PurePQ enforces 100% pure post-quantum TLS 1.3 (MLKEM1024 key exchange and
-	// FIPS 204 ML-DSA-44/65/87 peer certificates; zero classical curves or certs).
-	// When true, NewStore wraps TLSConfig with PurePQTLSConfig and fails closed
-	// with ErrPQConfigRequired if TLSConfig is nil (and Dial is nil).
-	PurePQ bool
-	// Dial optionally overrides etcd v3 client creation (useful for tests or custom TLS).
-	Dial func(endpoints []string, dialTimeout time.Duration) (KVClient, error)
+	TLSConfig   *tls.Config
 }
 
 // Store implements lease.Store against a hanzoai/kine (or etcd v3) endpoint set.
@@ -205,37 +86,19 @@ func NewStore(cfg Config) *Store {
 	if rpcTimeout <= 0 {
 		rpcTimeout = defaultRPCTimeout
 	}
-	var (
-		pqTLS   *tls.Config
-		initErr error
-	)
-	if cfg.TLSConfig != nil {
-		if cfg.PurePQ {
-			pqTLS = PurePQTLSConfig(cfg.TLSConfig)
-		} else {
-			pqTLS = PQTLSConfig(cfg.TLSConfig)
+	pqTLS, initErr := transport.Mutual(cfg.TLSConfig, false)
+	dialFn := func(endpoints []string, dt time.Duration) (KVClient, error) {
+		if initErr != nil {
+			return nil, initErr
 		}
-	}
-	dialFn := cfg.Dial
-	if dialFn == nil {
-		if (cfg.RequirePQ || cfg.PurePQ) && pqTLS == nil {
-			initErr = ErrPQConfigRequired
-		} else {
-			dialFn = func(endpoints []string, dt time.Duration) (KVClient, error) {
-				var tlsCfg *tls.Config
-				if pqTLS != nil {
-					tlsCfg = pqTLS.Clone()
-				}
-				return clientv3.New(clientv3.Config{
-					Endpoints:            endpoints,
-					DialTimeout:          dt,
-					DialKeepAliveTime:    defaultKeepAliveTime,
-					DialKeepAliveTimeout: defaultKeepAliveTimeout,
-					PermitWithoutStream:  true,
-					TLS:                  tlsCfg,
-				})
-			}
-		}
+		return clientv3.New(clientv3.Config{
+			Endpoints:            endpoints,
+			DialTimeout:          dt,
+			DialKeepAliveTime:    defaultKeepAliveTime,
+			DialKeepAliveTimeout: defaultKeepAliveTimeout,
+			PermitWithoutStream:  true,
+			TLS:                  pqTLS.Clone(),
+		})
 	}
 	return &Store{
 		endpoints:   clean,
@@ -325,7 +188,7 @@ func (s *Store) Get(ctx context.Context, key string) (lease.Record, error) {
 		}
 		cli, cerr := s.getClient()
 		if cerr != nil {
-			if errors.Is(cerr, ErrPQConfigRequired) {
+			if s.initErr != nil {
 				return lease.Record{}, cerr
 			}
 			err = cerr

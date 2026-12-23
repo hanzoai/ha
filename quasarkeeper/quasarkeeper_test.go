@@ -324,7 +324,6 @@ func startThreeNodePurePQCluster(t *testing.T, withDataDir bool) ([]*Server, []*
 				Keys:              keys[i],
 				Validators:        vals,
 				TLSConfig:         tlsCfg,
-				PurePQ:            true,
 				DataDir:           dataDir,
 				HeartbeatInterval: 100 * time.Millisecond,
 				ElectionTimeout:   1200 * time.Millisecond,
@@ -687,7 +686,6 @@ func TestWALPersistenceAndSnapshotRoundTrip(t *testing.T) {
 				Keys:             kp,
 				Validators:       []ValidatorIdentity{kp.Identity()},
 				TLSConfig:        tlsCfg,
-				PurePQ:           true,
 				DataDir:          dir,
 				SnapshotInterval: 5,
 			},
@@ -741,20 +739,7 @@ func TestWALPersistenceAndSnapshotRoundTrip(t *testing.T) {
 	}
 }
 
-func TestDeriveKeysAndExportImportBatchMigration(t *testing.T) {
-	seed := []byte("hanzo-quasarkeeper-deterministic-test-seed")
-	k1a, err := DeriveValidatorKeyPair(seed, "quasarkeeper-0", "127.0.0.1:9234")
-	if err != nil {
-		t.Fatal(err)
-	}
-	k1b, err := DeriveValidatorKeyPair(seed, "quasarkeeper-0", "127.0.0.1:9234")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Equal(k1a.Identity().MLDSAPubKey, k1b.Identity().MLDSAPubKey) {
-		t.Fatal("DeriveValidatorKeyPair is not deterministic")
-	}
-
+func TestExportImportBatchMigration(t *testing.T) {
 	// Spin up source server (simulating live ClickHouse Keeper) + 3-node Quasar Keeper target.
 	srcServers, _, _, _ := startThreeNodePurePQCluster(t, false)
 	dstServers, _, _, _ := startThreeNodePurePQCluster(t, true)
@@ -924,7 +909,6 @@ func TestLosslessWALSegmentRotationUnderConcurrentWrites(t *testing.T) {
 				Keys:             kp,
 				Validators:       []ValidatorIdentity{kp.Identity()},
 				TLSConfig:        tlsCfg,
-				PurePQ:           true,
 				DataDir:          dir,
 				SnapshotInterval: 10,
 			},
