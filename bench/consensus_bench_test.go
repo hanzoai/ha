@@ -1350,7 +1350,7 @@ func TestFullBenchmarkReport(t *testing.T) {
 
 		reports = append(reports, systemBenchReport{
 			System:              "Unified Native Quasar (Direct API)",
-			Crypto:              "Pure-PQ ML-KEM-1024 ZAP + BLS-12-381 + FIPS 204 ML-DSA-65",
+			Crypto:              "Pure-PQ ML-KEM-1024 ZAP + FIPS 204 ML-DSA-65",
 			WriteBatch1:         w1,
 			WriteBatch16:        w16,
 			WriteBatch64:        w64,
@@ -1463,7 +1463,7 @@ func TestFullBenchmarkReport(t *testing.T) {
 
 		reports = append(reports, systemBenchReport{
 			System:              "Native Pipelined Pure-PQ ZAP (ZAPClient)",
-			Crypto:              "Pure-PQ ML-KEM-1024 ZAP + BLS-12-381 + FIPS 204 ML-DSA-65 (Cert+Watch)",
+			Crypto:              "Pure-PQ ML-KEM-1024 ZAP + FIPS 204 ML-DSA-65 (Cert+Watch)",
 			WriteBatch1:         w1,
 			WriteBatch16:        w16,
 			WriteBatch64:        w64,
@@ -1539,7 +1539,7 @@ func TestFullBenchmarkReport(t *testing.T) {
 
 		reports = append(reports, systemBenchReport{
 			System:              "Raft Drop-In Adaptor (over Quasar)",
-			Crypto:              "Pure-PQ ML-KEM-1024 ZAP + BLS-12-381 + FIPS 204 ML-DSA-65",
+			Crypto:              "Pure-PQ ML-KEM-1024 ZAP + FIPS 204 ML-DSA-65",
 			WriteBatch1:         w1,
 			WriteBatch16:        w16,
 			WriteBatch64:        w64,
@@ -1607,7 +1607,7 @@ func TestFullBenchmarkReport(t *testing.T) {
 
 		reports = append(reports, systemBenchReport{
 			System:              "ZooKeeper Wire Adaptor (:9181 over Quasar)",
-			Crypto:              "Pure-PQ ML-KEM-1024 ZAP + BLS-12-381 + FIPS 204 ML-DSA-65",
+			Crypto:              "Pure-PQ ML-KEM-1024 ZAP + FIPS 204 ML-DSA-65",
 			WriteBatch1:         w1,
 			WriteBatch16:        w16,
 			WriteBatch64:        w64,

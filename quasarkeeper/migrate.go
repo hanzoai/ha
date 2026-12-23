@@ -378,7 +378,7 @@ func ExportSubtree(ctx context.Context, addr, rootPath string, workers int) ([]Z
 
 // ImportBatchesHTTP streams nodes in chunked gzipped ImportBatch requests to
 // a running Quasar Keeper admin endpoint (/admin/import-batch), committing
-// every chunk through 3-node BLS-12-381 + ML-DSA-65 Quasar consensus.
+// every chunk through 3-node ML-DSA-65 Quasar consensus.
 func ImportBatchesHTTP(ctx context.Context, adminURL string, nodes []ZNode, maxZxid int64, batchSize int) (int, error) {
 	if batchSize <= 0 {
 		batchSize = 2000

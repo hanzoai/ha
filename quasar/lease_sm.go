@@ -14,6 +14,7 @@ import (
 	"hash"
 	"sort"
 	"sync"
+	"unicode/utf8"
 
 	"hanzo.ai/ha/lease"
 )
@@ -82,6 +83,20 @@ func (m *LeaseStateMachine) GetLocal(key string) lease.Record {
 	return rec
 }
 
+type leaseRead struct {
+	Version uint8        `json:"version"`
+	Key     string       `json:"key"`
+	Record  lease.Record `json:"record"`
+}
+
+// Read runs behind the same quorum barrier as a local lease read.
+func (m *LeaseStateMachine) Read(key []byte) ([]byte, error) {
+	if len(key) == 0 || !utf8.Valid(key) || key[0] == 0 {
+		return nil, errors.New("quasar: invalid lease key")
+	}
+	return json.Marshal(leaseRead{certificateVersion, string(key), m.GetLocal(string(key))})
+}
+
 // Apply executes one deterministic lease mutation and updates StateHash in O(1).
 func (m *LeaseStateMachine) Apply(entry Entry) (Result, [32]byte) {
 	m.mu.Lock()
@@ -104,6 +119,9 @@ func (m *LeaseStateMachine) applyOneLocked(payload []byte) Result {
 	var mut leaseMutation
 	if err := json.Unmarshal(payload, &mut); err != nil {
 		return encodeLeaseReply(leaseReply{ErrCode: "invalid", ErrMsg: err.Error()})
+	}
+	if mut.Key == "" || (mut.Next.Key != "" && mut.Next.Key != mut.Key) {
+		return encodeLeaseReply(leaseReply{ErrCode: "invalid", ErrMsg: "lease key mismatch"})
 	}
 	if mut.Next.Epoch == 0 || mut.Next.Node == "" {
 		return encodeLeaseReply(leaseReply{ErrCode: "stale_epoch", ErrMsg: "positive epoch and node required"})
@@ -247,6 +265,7 @@ func hashLeaseRecord(rec lease.Record) [32]byte {
 type LeaseStore struct {
 	engine *Quasar
 	sm     *LeaseStateMachine
+	client *ZAPClient
 }
 
 // NewLeaseStore wraps eng and sm as a linearizable, PQ-certified lease.Store.
@@ -254,8 +273,26 @@ func NewLeaseStore(eng *Quasar, sm *LeaseStateMachine) *LeaseStore {
 	return &LeaseStore{engine: eng, sm: sm}
 }
 
+// Leases uses the connected Quasar state machine. The caller owns the
+// client's lifetime. No side database or local election is involved.
+func (c *ZAPClient) Leases() *LeaseStore {
+	return &LeaseStore{client: c}
+}
+
 // Get performs a linearizable Quasar ReadIndex barrier and returns the current lease record.
 func (s *LeaseStore) Get(ctx context.Context, key string) (lease.Record, error) {
+	if s.client != nil {
+		out, err := s.client.ReadLinearizable(ctx, []byte(key))
+		if err != nil {
+			return lease.Record{}, fmt.Errorf("%w: read: %w", lease.ErrQuorumLost, err)
+		}
+		var result leaseRead
+		if json.Unmarshal(out.Data, &result) != nil || result.Version != certificateVersion ||
+			result.Key != key || !validRecord(key, result.Record) {
+			return lease.Record{}, fmt.Errorf("%w: invalid lease response", lease.ErrQuorumLost)
+		}
+		return result.Record, nil
+	}
 	if err := s.engine.EnsureLinearizableRead(ctx); err != nil {
 		if errors.Is(err, ErrQuorumLost) {
 			return lease.Record{}, lease.ErrQuorumLost
@@ -281,7 +318,7 @@ func (s *LeaseStore) submit(ctx context.Context, mut leaseMutation) (bool, lease
 	if err != nil {
 		return false, lease.Record{}, err
 	}
-	res, err := s.engine.Submit(ctx, raw)
+	res, err := s.apply(ctx, raw)
 	if err != nil {
 		if errors.Is(err, ErrQuorumLost) {
 			return false, lease.Record{}, lease.ErrQuorumLost
@@ -289,8 +326,12 @@ func (s *LeaseStore) submit(ctx context.Context, mut leaseMutation) (bool, lease
 		return false, lease.Record{}, err
 	}
 	var rep leaseReply
-	if err := json.Unmarshal(res.Data, &rep); err != nil {
-		return false, lease.Record{}, err
+	if res.Err != "" || json.Unmarshal(res.Data, &rep) != nil || !validRecord(mut.Key, rep.Record) {
+		return false, lease.Record{}, fmt.Errorf("%w: invalid lease update", lease.ErrQuorumLost)
+	}
+	if rep.OK && (!rep.Record.Exists || rep.Record.Lease.Node != mut.Next.Node ||
+		rep.Record.Lease.Epoch != mut.Next.Epoch || rep.Record.ModRev <= mut.ExpectedModRev) {
+		return false, lease.Record{}, fmt.Errorf("%w: lease acknowledgement mismatch", lease.ErrQuorumLost)
 	}
 	switch rep.ErrCode {
 	case "":
@@ -304,4 +345,28 @@ func (s *LeaseStore) submit(ctx context.Context, mut leaseMutation) (bool, lease
 	}
 }
 
+func validRecord(key string, r lease.Record) bool {
+	if !r.Exists {
+		return r.ModRev == 0 && r.Lease.Key == "" && r.Lease.Epoch == 0
+	}
+	return r.ModRev > 0 && r.Lease.Key == key && r.Lease.Epoch > 0 && r.Lease.Node != ""
+}
+
+func (s *LeaseStore) apply(ctx context.Context, raw []byte) (Result, error) {
+	if s.client == nil {
+		return s.engine.Submit(ctx, raw)
+	}
+	// An interrupted CAS can have committed. The supervisor must read back
+	// its epoch before it may try again or authorize a writer.
+	resp, err := s.client.Apply(ctx, raw, false)
+	if err != nil {
+		return Result{}, fmt.Errorf("%w: update: %w", lease.ErrQuorumLost, err)
+	}
+	if len(resp.Results) != 1 {
+		return Result{}, fmt.Errorf("%w: missing lease update", lease.ErrQuorumLost)
+	}
+	return resp.Results[0], nil
+}
+
 var _ lease.Store = (*LeaseStore)(nil)
+var _ ReadableStateMachine = (*LeaseStateMachine)(nil)

@@ -22,17 +22,17 @@ import (
 	"time"
 
 	luxquasar "lux.network/consensus/protocol/quasar"
-	"lux.network/crypto/bls"
 	"lux.network/crypto/mldsa"
 	"lux.network/zap"
 
 	"hanzo.ai/ha/kine"
 	"hanzo.ai/ha/quasarha"
+	"hanzo.ai/ha/topology"
 )
 
 // Quasar ZAP message opcodes (0x30 range, domain-isolated to unified Quasar).
 const (
-	ZAPOpPropose      uint16 = 0x30 // proposer -> validator: propose entry/batch for BLS+ML-DSA-65 vote
+	ZAPOpPropose      uint16 = 0x30 // proposer -> validator: propose entry/batch for ML-DSA-65 vote
 	ZAPOpFinalized    uint16 = 0x31 // proposer -> validator: broadcast finalized entry + QuasarCert
 	ZAPOpSyncReq      uint16 = 0x32 // peer -> peer: catch-up request for entries or chunked snapshot
 	ZAPOpForward      uint16 = 0x33 // follower -> proposer: async forward client mutation/batch
@@ -43,7 +43,8 @@ const (
 )
 
 const (
-	quasarFIPSContext       = "Hanzo/HA/Quasar/v1"
+	certificateVersion      = 4
+	quasarFIPSContext       = "Hanzo/HA/Quasar/v4"
 	defaultRPCTimeout       = 5 * time.Second
 	defaultSnapshotInterval = 25000
 	defaultMaxBatchSize     = 64
@@ -56,7 +57,6 @@ const (
 type parsedValidator struct {
 	nodeID   string
 	zapAddr  string
-	blsPub   *bls.PublicKey
 	mldsaPub *mldsa.PublicKey
 }
 
@@ -76,7 +76,6 @@ type proposeResp struct {
 	NodeID   string
 	Epoch    uint64
 	Height   uint64
-	SigBLS   []byte
 	SigMLDSA []byte
 }
 
@@ -112,6 +111,11 @@ type forwardReq struct {
 	Batch     [][]byte
 }
 
+type pendingReply struct {
+	peer string
+	ch   chan forwardResp
+}
+
 type forwardResp struct {
 	ForwardID uint64
 	OK        bool
@@ -132,7 +136,6 @@ type viewChangeResp struct {
 	NodeID   string
 	Epoch    uint64
 	Height   uint64
-	SigBLS   []byte
 	SigMLDSA []byte
 }
 
@@ -174,7 +177,7 @@ type batchWaiterResult struct {
 }
 
 // Quasar executes unified native Lux Quasar dual-layer PQ consensus
-// (BLS-12-381 + FIPS 204 ML-DSA-65) over Pure-PQ mTLS ZAP for any deterministic
+// (FIPS 204 ML-DSA-65) over Pure-PQ mTLS ZAP for any deterministic
 // StateMachine. Zero Raft, zero duplicated consensus logic across adaptors.
 type Quasar struct {
 	cfg           Config
@@ -188,9 +191,6 @@ type Quasar struct {
 	threshold     int
 	maxBatchSize  int
 	logger        *slog.Logger
-
-	aggPKMu    sync.RWMutex
-	aggPKCache map[string]*bls.PublicKey
 
 	sm      StateMachine
 	batchSM BatchStateMachine
@@ -212,7 +212,7 @@ type Quasar struct {
 
 	fwdMu       sync.Mutex
 	nextFwdID   uint64
-	pendingFwds map[uint64]chan forwardResp
+	pendingFwds map[uint64]pendingReply
 
 	mu               sync.RWMutex
 	epoch            uint64
@@ -248,7 +248,7 @@ func New(cfg Config) (*Quasar, error) {
 	if cfg.NodeID == "" {
 		return nil, errors.New("quasar: NodeID is required")
 	}
-	if cfg.Keys == nil {
+	if cfg.Keys == nil || cfg.Keys.MLDSAPriv == nil || cfg.Keys.MLDSAPub == nil || cfg.Keys.NodeID != cfg.NodeID {
 		return nil, errors.New("quasar: ValidatorKeyPair is required")
 	}
 	if cfg.StateMachine == nil {
@@ -257,7 +257,7 @@ func New(cfg Config) (*Quasar, error) {
 	if len(cfg.Validators) == 0 {
 		cfg.Validators = []ValidatorIdentity{cfg.Keys.Identity()}
 	}
-	if cfg.PurePQ && cfg.TLSConfig == nil {
+	if (len(cfg.Validators) > 1 || cfg.ZAPAddr != "") && cfg.TLSConfig == nil {
 		return nil, kine.ErrPQConfigRequired
 	}
 	if cfg.Domain == "" {
@@ -287,11 +287,12 @@ func New(cfg Config) (*Quasar, error) {
 
 	vals := make(map[string]*parsedValidator, len(cfg.Validators))
 	order := make([]string, 0, len(cfg.Validators))
+	seenKeys := make(map[string]bool, len(cfg.Validators))
 	for _, vi := range cfg.Validators {
-		bpk, err := bls.PublicKeyFromCompressedBytes(vi.BLSPubKey)
-		if err != nil {
-			return nil, fmt.Errorf("quasar: parse BLS pubkey for %s: %w", vi.NodeID, err)
+		if vi.NodeID == "" || vals[vi.NodeID] != nil || seenKeys[string(vi.MLDSAPubKey)] {
+			return nil, errors.New("quasar: validators require distinct IDs and ML-DSA-65 keys")
 		}
+		seenKeys[string(vi.MLDSAPubKey)] = true
 		mpk, err := mldsa.PublicKeyFromBytes(vi.MLDSAPubKey, mldsa.MLDSA65)
 		if err != nil {
 			return nil, fmt.Errorf("quasar: parse ML-DSA-65 pubkey for %s: %w", vi.NodeID, err)
@@ -299,7 +300,6 @@ func New(cfg Config) (*Quasar, error) {
 		vals[vi.NodeID] = &parsedValidator{
 			nodeID:   vi.NodeID,
 			zapAddr:  vi.ZAPAddr,
-			blsPub:   bpk,
 			mldsaPub: mpk,
 		}
 		order = append(order, vi.NodeID)
@@ -309,8 +309,23 @@ func New(cfg Config) (*Quasar, error) {
 		return nil, fmt.Errorf("quasar: local NodeID %q missing from validator set", cfg.NodeID)
 	}
 
+	if local := vals[cfg.NodeID].mldsaPub.Bytes(); !bytes.Equal(local, cfg.Keys.MLDSAPub.Bytes()) ||
+		!bytes.Equal(local, cfg.Keys.MLDSAPriv.Public().(*mldsa.PublicKey).Bytes()) {
+		return nil, errors.New("quasar: local signing key does not match validator set")
+	}
+
 	threshold := len(order)/2 + 1
-	valRoot := computeValidatorSetRoot(order, vals)
+	switch len(order) {
+	case topology.ProfileBFT5.Voters:
+		threshold = topology.ProfileBFT5.Quorum
+	case topology.ProfileBFT7HIP0125.Voters:
+		threshold = topology.ProfileBFT7HIP0125.Quorum
+	}
+	valRoot, err := computeValidatorSetRoot(order, vals)
+	if err != nil {
+		return nil, err
+	}
+	verifier := &Quasar{validators: vals, chainID: cfg.Domain.ChainID(), threshold: threshold, valRoot: valRoot}
 
 	wal, err := openWAL(cfg.DataDir, cfg.WALSyncInterval)
 	if err != nil {
@@ -337,6 +352,10 @@ func New(cfg Config) (*Quasar, error) {
 				_ = wal.close()
 				return nil, fmt.Errorf("quasar: restore snapshot: %w", rerr)
 			}
+			if cfg.StateMachine.StateHash() != snap.StateHash {
+				_ = wal.close()
+				return nil, fmt.Errorf("%w: snapshot state hash mismatch", ErrCertInvalid)
+			}
 			height = snap.LastHeight
 			epoch = snap.LastEpoch
 			lastHash = snap.LastHash
@@ -345,6 +364,14 @@ func New(cfg Config) (*Quasar, error) {
 		for _, ent := range entries {
 			if ent.Height <= height {
 				continue
+			}
+			if ent.Height != height+1 || ent.Cert.PrevHash != lastHash {
+				_ = wal.close()
+				return nil, fmt.Errorf("%w: WAL discontinuity at height %d", ErrCertInvalid, ent.Height)
+			}
+			if err := verifier.VerifyCert(ent); err != nil {
+				_ = wal.close()
+				return nil, err
 			}
 			applyEntryToSM(cfg.StateMachine, batchSM, ent)
 			height = ent.Height
@@ -363,12 +390,15 @@ func New(cfg Config) (*Quasar, error) {
 
 	var tlsCfg *tls.Config
 	if cfg.TLSConfig != nil {
-		if cfg.PurePQ {
-			tlsCfg = kine.PurePQTLSConfig(cfg.TLSConfig)
-		} else {
-			tlsCfg = kine.PQTLSConfig(cfg.TLSConfig)
+		tlsCfg, err = transportTLS(cfg.TLSConfig, true)
+		if err != nil {
+			if wal != nil {
+				_ = wal.close()
+			}
+			return nil, err
 		}
 	}
+	cfg.PurePQ = true
 
 	ctx, cancel := context.WithCancel(context.Background())
 	e := &Quasar{
@@ -383,7 +413,7 @@ func New(cfg Config) (*Quasar, error) {
 		threshold:     threshold,
 		maxBatchSize:  cfg.MaxBatchSize,
 		logger:        cfg.Logger,
-		aggPKCache:    make(map[string]*bls.PublicKey, 8),
+
 		sm:            cfg.StateMachine,
 		batchSM:       batchSM,
 		readSM:        readSM,
@@ -399,7 +429,7 @@ func New(cfg Config) (*Quasar, error) {
 		logBaseHeight: logBaseHeight,
 		logEntries:    replayed,
 		cachedSnaps:   make(map[uint64]*cachedSnapEntry),
-		pendingFwds:   make(map[uint64]chan forwardResp),
+		pendingFwds:   make(map[uint64]pendingReply),
 		ctx:           ctx,
 		cancel:        cancel,
 	}
@@ -532,7 +562,7 @@ func (e *Quasar) Status() StatusSnapshot {
 		Threshold:     e.threshold,
 		QuorumHealthy: e.quorumHealthy.Load(),
 		PurePQ:        e.cfg.PurePQ,
-		Crypto:        "Quasar(BLS-12-381+ML-DSA-65)/ZAP-MLKEM1024",
+		Crypto:        "Quasar-v4(ML-DSA-65)/ZAP-MLKEM1024",
 		Domain:        e.domain,
 		AnchorChainID: e.anchorChainID,
 	}
@@ -562,7 +592,7 @@ func (e *Quasar) WaitForLeader(ctx context.Context) (string, error) {
 // Submit submits a single opaque mutation payload through unified Quasar PQ
 // consensus. When multiple goroutines submit concurrently on the leader,
 // Submit opportunistically coalesces them into a single group-commit Quasar
-// round (amortizing BLS-12-381 + ML-DSA-65 signing and ZAP RPCs).
+// round (amortizing ML-DSA-65 signing and ZAP RPCs).
 func (e *Quasar) Submit(ctx context.Context, payload []byte) (Result, error) {
 	if e.closed.Load() {
 		return Result{}, ErrClosed
@@ -606,7 +636,7 @@ func (e *Quasar) Submit(ctx context.Context, payload []byte) (Result, error) {
 }
 
 // SubmitBatch commits payloads atomically in ONE Quasar PQ consensus round
-// (single BLS-12-381 + ML-DSA-65 quorum certificate, single ZAP Propose/Finalized
+// (single ML-DSA-65 quorum certificate, single ZAP Propose/Finalized
 // exchange, single binary WAL record).
 func (e *Quasar) SubmitBatch(ctx context.Context, payloads [][]byte) ([]Result, error) {
 	if e.closed.Load() {
@@ -638,7 +668,7 @@ func (e *Quasar) SubmitBatch(ctx context.Context, payloads [][]byte) ([]Result, 
 				return nil, err
 			}
 		} else if lid != "" {
-			results, newLeader, err := e.forwardToLeader(ctx, lid, payloads)
+			results, newLeader, err := e.forwardToLeader(ctx, lid, ZAPOpForward, payloads)
 			if err == nil {
 				return results, nil
 			}
@@ -749,15 +779,14 @@ func (e *Quasar) proposeAsLeader(ctx context.Context, payloads [][]byte) ([]Resu
 		batch = payloads
 	}
 
-	valHash := computeEntryHash(nextHeight, tsMs, single, batch)
+	valHash := computeEntryHash(prevHash, nextHeight, tsMs, single, batch)
 	digest := e.finalityDigest(epoch, nextHeight, valHash)
 
-	selfBLS, selfMLDSA, err := e.signDigest(digest)
+	selfMLDSA, err := e.signDigest(digest)
 	if err != nil {
 		return nil, CommittedEntry{}, err
 	}
 
-	blsSigs := []*bls.Signature{selfBLS}
 	mlSigs := map[string][]byte{e.cfg.NodeID: selfMLDSA}
 
 	if len(e.valOrder) > 1 {
@@ -774,7 +803,6 @@ func (e *Quasar) proposeAsLeader(ctx context.Context, payloads [][]byte) ([]Resu
 
 		type voteOut struct {
 			nodeID   string
-			sigBLS   *bls.Signature
 			sigMLDSA []byte
 			higherEp uint64
 		}
@@ -812,16 +840,11 @@ func (e *Quasar) proposeAsLeader(ctx context.Context, payloads [][]byte) ([]Resu
 					voteCh <- voteOut{nodeID: pid}
 					return
 				}
-				bsig, err := bls.SignatureFromBytes(vr.SigBLS)
-				if err != nil || !bls.Verify(pv.blsPub, bsig, digest) {
-					voteCh <- voteOut{nodeID: pid}
-					return
-				}
 				if !pv.mldsaPub.VerifySignatureCtx(digest, vr.SigMLDSA, []byte(quasarFIPSContext)) {
 					voteCh <- voteOut{nodeID: pid}
 					return
 				}
-				voteCh <- voteOut{nodeID: pid, sigBLS: bsig, sigMLDSA: vr.SigMLDSA}
+				voteCh <- voteOut{nodeID: pid, sigMLDSA: vr.SigMLDSA}
 			}(peerID)
 		}
 
@@ -837,9 +860,9 @@ func (e *Quasar) proposeAsLeader(ctx context.Context, payloads [][]byte) ([]Resu
 				e.mu.Unlock()
 				return nil, CommittedEntry{}, ErrNotLeader
 			}
-			if v.sigBLS != nil && len(v.sigMLDSA) > 0 {
+			if len(v.sigMLDSA) > 0 {
 				if _, dup := mlSigs[v.nodeID]; !dup {
-					blsSigs = append(blsSigs, v.sigBLS)
+
 					mlSigs[v.nodeID] = v.sigMLDSA
 				}
 			}
@@ -856,18 +879,14 @@ func (e *Quasar) proposeAsLeader(ctx context.Context, payloads [][]byte) ([]Resu
 	}
 	e.quorumHealthy.Store(true)
 
-	aggBLS, err := bls.AggregateSignatures(blsSigs)
-	if err != nil {
-		return nil, CommittedEntry{}, fmt.Errorf("quasar: aggregate BLS signatures: %w", err)
-	}
 	cert := QuasarCert{
+		Version:        certificateVersion,
 		ChainID:        e.chainID,
 		Epoch:          epoch,
 		Height:         nextHeight,
 		PrevHash:       prevHash,
 		ValueHash:      valHash,
 		FinalityDigest: digest,
-		AggregateBLS:   bls.SignatureToBytes(aggBLS),
 		MLDSASigs:      mlSigs,
 	}
 	entry := CommittedEntry{
@@ -879,9 +898,7 @@ func (e *Quasar) proposeAsLeader(ctx context.Context, payloads [][]byte) ([]Resu
 		Cert:        cert,
 	}
 
-	// Self-verify aggregated BLS-12-381 signature fail-closed before applying
-	// (every peer's individual BLS and ML-DSA-65 vote was already verified above).
-	if err := e.verifyAggregateBLS(mlSigs, aggBLS, digest); err != nil {
+	if err := e.VerifyCert(entry); err != nil {
 		return nil, CommittedEntry{}, err
 	}
 
@@ -1104,13 +1121,12 @@ func (e *Quasar) ForceCompact() error {
 	}, sealedSeq)
 }
 
-// VerifyCert cryptographically verifies both the aggregated BLS-12-381 signature
-// and every FIPS 204 ML-DSA-65 validator signature in entry.Cert fail-closed.
-// Verification of BLS-12-381 pairing and ML-DSA-65 lattice signatures overlaps
-// concurrently across cores, and aggregated BLS public keys are cached per
-// sorted signer set.
+// VerifyCert checks the complete v4 quorum against the committed validator set.
 func (e *Quasar) VerifyCert(entry CommittedEntry) error {
-	valHash := computeEntryHash(entry.Height, entry.TimestampMs, entry.Payload, entry.Batch)
+	if entry.Cert.Version != certificateVersion || entry.Cert.Height != entry.Height || entry.Cert.Epoch != entry.Epoch {
+		return fmt.Errorf("%w: certificate version or position mismatch", ErrCertInvalid)
+	}
+	valHash := computeEntryHash(entry.Cert.PrevHash, entry.Height, entry.TimestampMs, entry.Payload, entry.Batch)
 	if entry.Cert.ValueHash != valHash {
 		return fmt.Errorf("%w: value hash mismatch", ErrCertInvalid)
 	}
@@ -1125,101 +1141,13 @@ func (e *Quasar) VerifyCert(entry CommittedEntry) error {
 		return fmt.Errorf("%w: insufficient signers %d < %d", ErrCertInvalid, len(entry.Cert.MLDSASigs), e.threshold)
 	}
 
-	signerIDs := make([]string, 0, len(entry.Cert.MLDSASigs))
-	for nid := range entry.Cert.MLDSASigs {
-		if _, ok := e.validators[nid]; !ok {
-			return fmt.Errorf("%w: unknown validator %q", ErrCertInvalid, nid)
+	for id, sig := range entry.Cert.MLDSASigs {
+		v := e.validators[id]
+		if v == nil || !v.mldsaPub.VerifySignatureCtx(wantDigest, sig, []byte(quasarFIPSContext)) {
+			return fmt.Errorf("%w: invalid ML-DSA-65 vote from %q", ErrCertInvalid, id)
 		}
-		signerIDs = append(signerIDs, nid)
-	}
-	sort.Strings(signerIDs)
-
-	aggPK, err := e.getAggregatedBLSPubKey(signerIDs)
-	if err != nil {
-		return err
-	}
-	aggSig, err := bls.SignatureFromBytes(entry.Cert.AggregateBLS)
-	if err != nil {
-		return fmt.Errorf("%w: parse aggregate BLS sig: %v", ErrCertInvalid, err)
-	}
-
-	// Overlap BLS-12-381 pairing verification with FIPS 204 ML-DSA-65 verifications.
-	blsErrCh := make(chan error, 1)
-	go func() {
-		if !bls.Verify(aggPK, aggSig, wantDigest) {
-			blsErrCh <- fmt.Errorf("%w: aggregate BLS-12-381 signature verification failed", ErrCertInvalid)
-			return
-		}
-		blsErrCh <- nil
-	}()
-
-	fipsCtx := []byte(quasarFIPSContext)
-	var mlErr error
-	for _, nid := range signerIDs {
-		pv := e.validators[nid]
-		sig := entry.Cert.MLDSASigs[nid]
-		if !pv.mldsaPub.VerifySignatureCtx(wantDigest, sig, fipsCtx) {
-			mlErr = fmt.Errorf("%w: invalid ML-DSA-65 signature from %q", ErrCertInvalid, nid)
-			break
-		}
-	}
-	blsErr := <-blsErrCh
-	if mlErr != nil {
-		return mlErr
-	}
-	return blsErr
-}
-
-func (e *Quasar) verifyAggregateBLS(mlSigs map[string][]byte, aggSig *bls.Signature, digest []byte) error {
-	signerIDs := make([]string, 0, len(mlSigs))
-	for nid := range mlSigs {
-		signerIDs = append(signerIDs, nid)
-	}
-	sort.Strings(signerIDs)
-	aggPK, err := e.getAggregatedBLSPubKey(signerIDs)
-	if err != nil {
-		return err
-	}
-	if !bls.Verify(aggPK, aggSig, digest) {
-		return fmt.Errorf("%w: aggregate BLS-12-381 signature verification failed", ErrCertInvalid)
 	}
 	return nil
-}
-
-func (e *Quasar) getAggregatedBLSPubKey(sortedSignerIDs []string) (*bls.PublicKey, error) {
-	var keyBuf [128]byte
-	kb := keyBuf[:0]
-	for i, id := range sortedSignerIDs {
-		if i > 0 {
-			kb = append(kb, ',')
-		}
-		kb = append(kb, id...)
-	}
-	cacheKey := string(kb)
-
-	e.aggPKMu.RLock()
-	cached, ok := e.aggPKCache[cacheKey]
-	e.aggPKMu.RUnlock()
-	if ok {
-		return cached, nil
-	}
-
-	pks := make([]*bls.PublicKey, 0, len(sortedSignerIDs))
-	for _, nid := range sortedSignerIDs {
-		pv, exists := e.validators[nid]
-		if !exists {
-			return nil, fmt.Errorf("%w: unknown validator %q", ErrCertInvalid, nid)
-		}
-		pks = append(pks, pv.blsPub)
-	}
-	aggPK, err := bls.AggregatePublicKeys(pks)
-	if err != nil {
-		return nil, fmt.Errorf("%w: aggregate BLS pubkeys: %v", ErrCertInvalid, err)
-	}
-	e.aggPKMu.Lock()
-	e.aggPKCache[cacheKey] = aggPK
-	e.aggPKMu.Unlock()
-	return aggPK, nil
 }
 
 func (e *Quasar) finalityDigest(epoch, height uint64, valHash [32]byte) []byte {
@@ -1239,33 +1167,17 @@ func (e *Quasar) finalityDigest(epoch, height uint64, valHash [32]byte) []byte {
 
 func (e *Quasar) viewChangeDigest(epoch uint64, candidateID string) []byte {
 	var stack [128]byte
-	buf := append(stack[:0], "hanzo/ha/quasar/viewchange/v1:"...)
+	buf := append(stack[:0], "hanzo/ha/quasar/viewchange/v4:"...)
 	buf = binary.BigEndian.AppendUint32(buf, e.chainID)
 	buf = binary.BigEndian.AppendUint64(buf, epoch)
+	buf = append(buf, e.valRoot[:]...)
 	buf = append(buf, candidateID...)
 	sum := sha256.Sum256(buf)
 	return sum[:]
 }
 
-func (e *Quasar) signDigest(digest []byte) (*bls.Signature, []byte, error) {
-	type mlRes struct {
-		sig []byte
-		err error
-	}
-	mlCh := make(chan mlRes, 1)
-	go func() {
-		msig, err := e.keys.MLDSAPriv.SignCtx(rand.Reader, digest, []byte(quasarFIPSContext))
-		mlCh <- mlRes{sig: msig, err: err}
-	}()
-	bsig, berr := e.keys.BLSSec.Sign(digest)
-	mr := <-mlCh
-	if berr != nil {
-		return nil, nil, fmt.Errorf("quasar: BLS sign: %w", berr)
-	}
-	if mr.err != nil {
-		return nil, nil, fmt.Errorf("quasar: ML-DSA-65 sign: %w", mr.err)
-	}
-	return bsig, mr.sig, nil
+func (e *Quasar) signDigest(digest []byte) ([]byte, error) {
+	return e.keys.MLDSAPriv.SignCtx(rand.Reader, digest, []byte(quasarFIPSContext))
 }
 
 // --- Pure-PQ ZAP P2P handlers & custom frontend extension hooks ---
@@ -1360,9 +1272,9 @@ func (e *Quasar) handleZAPPropose(_ context.Context, _ string, msg *zap.Message)
 		}))
 	}
 
-	valHash := computeEntryHash(req.Height, req.TimestampMs, req.Payload, req.Batch)
+	valHash := computeEntryHash(req.PrevHash, req.Height, req.TimestampMs, req.Payload, req.Batch)
 	digest := e.finalityDigest(req.Epoch, req.Height, valHash)
-	bsig, msig, err := e.signDigest(digest)
+	msig, err := e.signDigest(digest)
 	if err != nil {
 		return encodeZAPRaw(ZAPOpPropose, encodeProposeResp(&proposeResp{OK: false, Err: err.Error(), NodeID: e.cfg.NodeID}))
 	}
@@ -1371,7 +1283,6 @@ func (e *Quasar) handleZAPPropose(_ context.Context, _ string, msg *zap.Message)
 		NodeID:   e.cfg.NodeID,
 		Epoch:    req.Epoch,
 		Height:   req.Height,
-		SigBLS:   bls.SignatureToBytes(bsig),
 		SigMLDSA: msig,
 	}))
 }
@@ -1527,13 +1438,26 @@ func (e *Quasar) handleZAPSyncReq(_ context.Context, _ string, msg *zap.Message)
 }
 
 func (e *Quasar) handleZAPForward(_ context.Context, from string, msg *zap.Message) (*zap.Message, error) {
+	return e.handleLeaderRequest(ZAPOpForward, from, msg)
+}
+
+func (e *Quasar) handleZAPReadIndex(_ context.Context, from string, msg *zap.Message) (*zap.Message, error) {
+	return e.handleLeaderRequest(ZAPOpReadIndex, from, msg)
+}
+
+// A quorum may need a reply from this very connection. Acknowledge the
+// request before waiting for votes so its receive loop can make progress.
+func (e *Quasar) handleLeaderRequest(op uint16, from string, msg *zap.Message) (*zap.Message, error) {
+	if e.validators[from] == nil {
+		return encodeZAPRaw(op, encodeFinalizedAck(&finalizedAck{Err: "unknown validator"}))
+	}
 	raw, err := decodeZAPRaw(msg)
 	if err != nil {
-		return encodeZAPRaw(ZAPOpForward, encodeFinalizedAck(&finalizedAck{OK: false, Err: err.Error()}))
+		return encodeZAPRaw(op, encodeFinalizedAck(&finalizedAck{OK: false, Err: err.Error()}))
 	}
 	req, err := decodeForwardReq(raw)
 	if err != nil {
-		return encodeZAPRaw(ZAPOpForward, encodeFinalizedAck(&finalizedAck{OK: false, Err: err.Error()}))
+		return encodeZAPRaw(op, encodeFinalizedAck(&finalizedAck{OK: false, Err: err.Error()}))
 	}
 
 	e.wg.Add(1)
@@ -1547,6 +1471,19 @@ func (e *Quasar) handleZAPForward(_ context.Context, from string, msg *zap.Messa
 			out.OK = false
 			out.LeaderID = lid
 			out.Err = ErrNotLeader.Error()
+		} else if op == ZAPOpReadIndex {
+			confirmed := e.sendHeartbeats(e.ctx)
+			e.mu.RLock()
+			out.LeaderID = e.leaderID
+			if confirmed && e.leaderID == e.cfg.NodeID {
+				out.OK = true
+				out.Results = []Result{{Data: encodeReadIndexResp(&readIndexResp{
+					OK: true, LeaderID: e.leaderID, Epoch: e.epoch, Height: e.height, StateHash: e.lastStateHash,
+				})}}
+			} else {
+				out.Err = ErrQuorumLost.Error()
+			}
+			e.mu.RUnlock()
 		} else {
 			payloads := fReq.Batch
 			if len(payloads) == 0 {
@@ -1570,10 +1507,10 @@ func (e *Quasar) handleZAPForward(_ context.Context, from string, msg *zap.Messa
 		defer rcancel()
 		_, _ = e.callPeerBin(rctx, peerID, ZAPOpForwardReply, encodeForwardResp(&out))
 	}(from, req)
-	return encodeZAPRaw(ZAPOpForward, encodeFinalizedAck(&finalizedAck{OK: true}))
+	return encodeZAPRaw(op, encodeFinalizedAck(&finalizedAck{OK: true}))
 }
 
-func (e *Quasar) handleZAPForwardReply(_ context.Context, _ string, msg *zap.Message) (*zap.Message, error) {
+func (e *Quasar) handleZAPForwardReply(_ context.Context, from string, msg *zap.Message) (*zap.Message, error) {
 	raw, err := decodeZAPRaw(msg)
 	if err != nil {
 		return encodeZAPRaw(ZAPOpForwardReply, encodeFinalizedAck(&finalizedAck{OK: false}))
@@ -1583,14 +1520,15 @@ func (e *Quasar) handleZAPForwardReply(_ context.Context, _ string, msg *zap.Mes
 		return encodeZAPRaw(ZAPOpForwardReply, encodeFinalizedAck(&finalizedAck{OK: false}))
 	}
 	e.fwdMu.Lock()
-	ch, ok := e.pendingFwds[resp.ForwardID]
+	p, ok := e.pendingFwds[resp.ForwardID]
+	ok = ok && p.peer == from
 	if ok {
 		delete(e.pendingFwds, resp.ForwardID)
 	}
 	e.fwdMu.Unlock()
 	if ok {
 		select {
-		case ch <- resp:
+		case p.ch <- resp:
 		default:
 		}
 	}
@@ -1624,7 +1562,7 @@ func (e *Quasar) handleZAPViewChange(_ context.Context, _ string, msg *zap.Messa
 	e.mu.Unlock()
 
 	digest := e.viewChangeDigest(req.Epoch, req.CandidateID)
-	bsig, msig, err := e.signDigest(digest)
+	msig, err := e.signDigest(digest)
 	if err != nil {
 		return encodeZAPRaw(ZAPOpViewChange, encodeViewChangeResp(&viewChangeResp{Granted: false, NodeID: e.cfg.NodeID}))
 	}
@@ -1633,12 +1571,11 @@ func (e *Quasar) handleZAPViewChange(_ context.Context, _ string, msg *zap.Messa
 		NodeID:   e.cfg.NodeID,
 		Epoch:    req.Epoch,
 		Height:   curH,
-		SigBLS:   bls.SignatureToBytes(bsig),
 		SigMLDSA: msig,
 	}))
 }
 
-func (e *Quasar) handleZAPHeartbeat(_ context.Context, _ string, msg *zap.Message) (*zap.Message, error) {
+func (e *Quasar) handleZAPHeartbeat(_ context.Context, from string, msg *zap.Message) (*zap.Message, error) {
 	raw, err := decodeZAPRaw(msg)
 	if err != nil {
 		return encodeZAPRaw(ZAPOpHeartbeat, encodeHeartbeatResp(&heartbeatResp{OK: false}))
@@ -1648,7 +1585,7 @@ func (e *Quasar) handleZAPHeartbeat(_ context.Context, _ string, msg *zap.Messag
 		return encodeZAPRaw(ZAPOpHeartbeat, encodeHeartbeatResp(&heartbeatResp{OK: false}))
 	}
 	e.mu.Lock()
-	if req.Epoch < e.epoch && req.Height <= e.height {
+	if e.validators[from] == nil || req.LeaderID != from || req.Epoch < e.epoch {
 		curEp, curH := e.epoch, e.height
 		e.mu.Unlock()
 		return encodeZAPRaw(ZAPOpHeartbeat, encodeHeartbeatResp(&heartbeatResp{OK: false, Epoch: curEp, Height: curH}))
@@ -1686,31 +1623,6 @@ func (e *Quasar) handleZAPHeartbeat(_ context.Context, _ string, msg *zap.Messag
 	}))
 }
 
-func (e *Quasar) handleZAPReadIndex(_ context.Context, _ string, _ *zap.Message) (*zap.Message, error) {
-	e.mu.RLock()
-	lid := e.leaderID
-	isLeader := lid == e.cfg.NodeID
-	curEp := e.epoch
-	curH := e.height
-	curSH := e.lastStateHash
-	e.mu.RUnlock()
-	if !isLeader {
-		return encodeZAPRaw(ZAPOpReadIndex, encodeReadIndexResp(&readIndexResp{
-			OK:       false,
-			LeaderID: lid,
-			Epoch:    curEp,
-			Height:   curH,
-		}))
-	}
-	return encodeZAPRaw(ZAPOpReadIndex, encodeReadIndexResp(&readIndexResp{
-		OK:        true,
-		LeaderID:  e.cfg.NodeID,
-		Epoch:     curEp,
-		Height:    curH,
-		StateHash: curSH,
-	}))
-}
-
 // EnsureLinearizableRead guarantees the local StateMachine reflects at least
 // the active proposer's latest committed height (and identical StateHash when
 // equal), failing closed if quorum is lost and self-healing any divergence.
@@ -1721,70 +1633,33 @@ func (e *Quasar) EnsureLinearizableRead(ctx context.Context) error {
 	e.mu.RLock()
 	lid := e.leaderID
 	if lid == e.cfg.NodeID {
-		healthy := e.quorumHealthy.Load()
 		e.mu.RUnlock()
-		if !healthy {
+		if !e.sendHeartbeats(ctx) {
 			return ErrQuorumLost
 		}
 		return nil
 	}
-	lastPing := e.lastLeaderPing
-	lastLH := e.lastLeaderHeight
 	e.mu.RUnlock()
 
 	if lid == "" {
 		return ErrQuorumLost
 	}
 
-	var (
-		targetH  uint64
-		targetSH [32]byte
-	)
-	rctx, rcancel := context.WithTimeout(ctx, 1500*time.Millisecond)
-	rawRI, err := e.callPeerBin(rctx, lid, ZAPOpReadIndex, []byte{1})
-	rcancel()
-	if err == nil {
-		ri, derr := decodeReadIndexResp(rawRI)
-		if derr != nil {
-			return ErrQuorumLost
-		}
-		if !ri.OK {
-			if ri.LeaderID != "" && ri.LeaderID != lid {
-				e.mu.Lock()
-				e.leaderID = ri.LeaderID
-				e.mu.Unlock()
-				lid = ri.LeaderID
-				if lid == e.cfg.NodeID {
-					if !e.quorumHealthy.Load() {
-						return ErrQuorumLost
-					}
-					return nil
-				}
-				rctx2, rcancel2 := context.WithTimeout(ctx, 1500*time.Millisecond)
-				rawRI2, err2 := e.callPeerBin(rctx2, lid, ZAPOpReadIndex, []byte{1})
-				rcancel2()
-				if err2 != nil {
-					return ErrQuorumLost
-				}
-				ri, derr = decodeReadIndexResp(rawRI2)
-				if derr != nil || !ri.OK {
-					return ErrQuorumLost
-				}
-			} else {
-				return ErrQuorumLost
-			}
-		}
-		targetH = ri.Height
-		targetSH = ri.StateHash
-	} else {
-		if time.Since(lastPing) > e.cfg.ElectionTimeout {
-			return ErrQuorumLost
-		}
-		targetH = lastLH
+	rows, peer, err := e.forwardToLeader(ctx, lid, ZAPOpReadIndex, nil)
+	if err != nil || len(rows) != 1 || peer != lid {
+		return ErrQuorumLost
 	}
-
+	ri, err := decodeReadIndexResp(rows[0].Data)
+	if err != nil || !ri.OK || ri.LeaderID != lid {
+		return ErrQuorumLost
+	}
+	targetH, targetSH := ri.Height, ri.StateHash
 	for {
 		e.mu.RLock()
+		if e.leaderID != lid || ri.Epoch < e.epoch {
+			e.mu.RUnlock()
+			return ErrQuorumLost
+		}
 		curH := e.height
 		curSH := e.lastStateHash
 		waitCh := e.heightWaitCh
@@ -1849,7 +1724,7 @@ func (e *Quasar) consensusLoop() {
 			e.mu.RUnlock()
 
 			if isLeader {
-				e.sendHeartbeats()
+				e.sendHeartbeats(e.ctx)
 			} else if !e.syncInFlight.Load() && time.Since(lastPing) > e.cfg.ElectionTimeout+time.Duration(rank)*120*time.Millisecond {
 				_ = e.tryElect(e.ctx)
 			}
@@ -1857,11 +1732,11 @@ func (e *Quasar) consensusLoop() {
 	}
 }
 
-func (e *Quasar) sendHeartbeats() {
+func (e *Quasar) sendHeartbeats(ctx context.Context) bool {
 	e.mu.RLock()
 	if e.leaderID != e.cfg.NodeID {
 		e.mu.RUnlock()
-		return
+		return false
 	}
 	req := heartbeatReq{
 		LeaderID:  e.cfg.NodeID,
@@ -1886,7 +1761,7 @@ func (e *Quasar) sendHeartbeats() {
 		wg.Add(1)
 		go func(peerID string) {
 			defer wg.Done()
-			rctx, cancel := context.WithTimeout(e.ctx, e.cfg.HeartbeatInterval*2)
+			rctx, cancel := context.WithTimeout(ctx, e.cfg.HeartbeatInterval*2)
 			defer cancel()
 			rawResp, err := e.callPeerBin(rctx, peerID, ZAPOpHeartbeat, reqBytes)
 			if err != nil {
@@ -1906,25 +1781,24 @@ func (e *Quasar) sendHeartbeats() {
 				stepped.Store(true)
 				return
 			}
-			if resp.OK {
+			if resp.OK && resp.Epoch == req.Epoch {
 				acks.Add(1)
 			}
 		}(pid)
 	}
 	wg.Wait()
 
-	if stepped.Load() {
-		e.quorumHealthy.Store(false)
-		return
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if ctx.Err() != nil || stepped.Load() || req.Epoch != e.epoch || e.leaderID != e.cfg.NodeID {
+		return false
 	}
-	if int(acks.Load()) >= e.threshold {
-		e.mu.Lock()
+	confirmed := int(acks.Load()) >= e.threshold
+	e.quorumHealthy.Store(confirmed)
+	if confirmed {
 		e.lastLeaderPing = time.Now()
-		e.mu.Unlock()
-		e.quorumHealthy.Store(true)
-	} else {
-		e.quorumHealthy.Store(false)
 	}
+	return confirmed
 }
 
 func (e *Quasar) tryElect(ctx context.Context) error {
@@ -1983,10 +1857,6 @@ func (e *Quasar) tryElect(ctx context.Context) error {
 			if pv == nil {
 				return
 			}
-			bsig, err := bls.SignatureFromBytes(vr.SigBLS)
-			if err != nil || !bls.Verify(pv.blsPub, bsig, digest) {
-				return
-			}
 			if !pv.mldsaPub.VerifySignatureCtx(digest, vr.SigMLDSA, []byte(quasarFIPSContext)) {
 				return
 			}
@@ -2023,7 +1893,7 @@ func (e *Quasar) tryElect(ctx context.Context) error {
 	}
 	e.mu.Unlock()
 	e.quorumHealthy.Store(true)
-	e.sendHeartbeats()
+	e.sendHeartbeats(ctx)
 	return nil
 }
 
@@ -2169,12 +2039,12 @@ func (e *Quasar) syncFromPeerInternal(ctx context.Context, peerID string, forceS
 	}
 }
 
-func (e *Quasar) forwardToLeader(ctx context.Context, leaderID string, payloads [][]byte) ([]Result, string, error) {
+func (e *Quasar) forwardToLeader(ctx context.Context, leaderID string, op uint16, payloads [][]byte) ([]Result, string, error) {
 	e.fwdMu.Lock()
 	e.nextFwdID++
 	fwdID := e.nextFwdID
 	ch := make(chan forwardResp, 1)
-	e.pendingFwds[fwdID] = ch
+	e.pendingFwds[fwdID] = pendingReply{peer: leaderID, ch: ch}
 	e.fwdMu.Unlock()
 
 	defer func() {
@@ -2199,7 +2069,7 @@ func (e *Quasar) forwardToLeader(ctx context.Context, leaderID string, payloads 
 	}
 	rctx, cancel := context.WithTimeout(ctx, fwdTimeout)
 	defer cancel()
-	rawAck, err := e.callPeerBin(rctx, leaderID, ZAPOpForward, encodeForwardReq(&req))
+	rawAck, err := e.callPeerBin(rctx, leaderID, op, encodeForwardReq(&req))
 	if err != nil {
 		return nil, "", err
 	}
@@ -2223,15 +2093,20 @@ func (e *Quasar) forwardToLeader(ctx context.Context, leaderID string, payloads 
 	if !resp.OK {
 		return nil, resp.LeaderID, errors.New(resp.Err)
 	}
-	if resp.Entry != nil {
-		if err := e.VerifyCert(*resp.Entry); err == nil {
-			e.mu.RLock()
-			curH := e.height
-			e.mu.RUnlock()
-			if resp.Entry.Height > curH+1 {
-				_ = e.SyncFromPeer(ctx, leaderID)
+	if op == ZAPOpForward {
+		if resp.Entry == nil || e.VerifyCert(*resp.Entry) != nil {
+			return nil, resp.LeaderID, ErrCertInvalid
+		}
+		e.mu.RLock()
+		curH := e.height
+		e.mu.RUnlock()
+		if resp.Entry.Height > curH+1 {
+			if err := e.SyncFromPeer(ctx, leaderID); err != nil {
+				return nil, resp.LeaderID, err
 			}
-			_, _, _, _ = e.applyCommitted(*resp.Entry, false)
+		}
+		if _, _, _, err := e.applyCommitted(*resp.Entry, false); err != nil {
+			return nil, resp.LeaderID, err
 		}
 	}
 	return resp.Results, resp.LeaderID, nil
@@ -2281,22 +2156,20 @@ func (e *Quasar) callPeerBin(ctx context.Context, peerID string, op uint16, payl
 	return out, nil
 }
 
-func computeValidatorSetRoot(order []string, vals map[string]*parsedValidator) [48]byte {
-	h1 := sha256.New()
-	h2 := sha256.New()
-	_, _ = h1.Write([]byte("hanzo/ha/quasar/valset/v1/hi:"))
-	_, _ = h2.Write([]byte("hanzo/ha/quasar/valset/v1/lo:"))
-	for _, id := range order {
-		pv := vals[id]
-		_, _ = h1.Write([]byte(id))
-		_, _ = h1.Write(bls.PublicKeyToCompressedBytes(pv.blsPub))
-		_, _ = h2.Write([]byte(id))
-		_, _ = h2.Write(pv.mldsaPub.Bytes())
+func computeValidatorSetRoot(order []string, vals map[string]*parsedValidator) ([48]byte, error) {
+	leaves := make([]luxquasar.WeightedValidatorLeaf, len(order))
+	for i, id := range order {
+		leaves[i] = luxquasar.WeightedValidatorLeaf{
+			ValidatorID:    quasarha.DeriveValidatorID(id),
+			PublicKey:      vals[id].mldsaPub.Bytes(),
+			VotingWeight:   1,
+			ParameterSetID: uint8(luxquasar.QuorumSchemeMLDSA65),
+			KeyVersion:     1,
+		}
 	}
-	var root [48]byte
-	s1 := h1.Sum(nil)
-	s2 := h2.Sum(nil)
-	copy(root[:32], s1[:32])
-	copy(root[32:], s2[:16])
-	return root
+	set, err := luxquasar.BuildWeightedValidatorSet(1, leaves)
+	if err != nil {
+		return [48]byte{}, err
+	}
+	return set.Root(), nil
 }

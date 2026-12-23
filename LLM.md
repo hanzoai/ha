@@ -4,6 +4,11 @@
 
 `LLM.md` is the canonical AI instruction file; `AGENTS.md`, `CLAUDE.md`, and `GEMINI.md` are local symlinks to `LLM.md` (gitignored per repo convention).
 
+Quasar v4 requires ML-DSA-65 quorum votes and verified mutual TLS over ZAP.
+The snapshot and journal formats are versioned. A pre-v4 store must stay
+offline until an authorized migration verifies its history. A SQL writer
+uses the shared lease domain over ZAP and refuses stale or unavailable reads.
+
 ## Non-Negotiable Architecture Rules
 
 1. **Naming:** Always use **Hanzo KV** (`hanzoai/kv`). Never use third-party cache fork names.
@@ -24,7 +29,7 @@ ha (root, zero external deps)
               └── lease    (QuorumStore, MemoryStore, Elector CAS + monotonic epochs + Quasar certs)
                     ├── ledger   (immutable hash-chained Quasar state ledger, StateRoot, Verify, StateAt)
                     ├── kine     (hanzoai/kine etcd v3 KV.Txn ModRevision CAS adapter)
-                    ├── quasar   (Unified Quasar + StateMachine + AnchorObserver(36963) + LeaseStore; BLS-12-381+ML-DSA-65 over Pure-PQ ZAP v1.2.14, group-commit batching, lossless WAL rotation, ReadIndex, O(1) StateHash)
+                    ├── quasar   (Unified Quasar + StateMachine + AnchorObserver(36963) + LeaseStore; ML-DSA-65 over Pure-PQ ZAP v1.2.14, group-commit batching, lossless WAL rotation, ReadIndex, O(1) StateHash)
                     │     ├── raft         (Thin stateless Raft drop-in FSM/Node adaptor over quasar.Quasar)
                     │     └── quasarkeeper (Thin stateless ZooKeeper/ClickHouse Keeper :9181 wire + TreeStateMachine over quasar.Quasar; ZERO Raft/NuRaft)
                     ├── ingress  (DynamicProvider + EpochConnectionTracker for hanzo-ingress)

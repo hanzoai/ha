@@ -17,8 +17,6 @@ import (
 	"time"
 
 	"lux.network/zap"
-
-	"hanzo.ai/ha/kine"
 )
 
 // Native pipelined Pure-PQ ZAP client/server opcodes (0x39-0x3D).
@@ -307,12 +305,12 @@ func (e *Quasar) handleZAPClientReadLinearizable(ctx context.Context, _ string, 
 		return encodeZAPRaw(ZAPOpClientReadLinearizable, encodeClientReadResp(&ClientReadResponse{OK: false, Err: err.Error()}))
 	}
 
-	var data []byte
-	if e.readSM != nil {
-		data, err = e.readSM.Read(query)
-		if err != nil {
-			return encodeZAPRaw(ZAPOpClientReadLinearizable, encodeClientReadResp(&ClientReadResponse{OK: false, Err: err.Error()}))
-		}
+	if e.readSM == nil {
+		return encodeZAPRaw(ZAPOpClientReadLinearizable, encodeClientReadResp(&ClientReadResponse{Err: "quasar: state machine does not support queries"}))
+	}
+	data, err := e.readSM.Read(query)
+	if err != nil {
+		return encodeZAPRaw(ZAPOpClientReadLinearizable, encodeClientReadResp(&ClientReadResponse{OK: false, Err: err.Error()}))
 	}
 	e.mu.RLock()
 	ep, h := e.epoch, e.height
@@ -407,19 +405,12 @@ func DialZAPClient(cfg ZAPClientConfig) (*ZAPClient, error) {
 	if cfg.TargetAddr == "" {
 		return nil, errors.New("quasar: TargetAddr is required")
 	}
-	if cfg.PurePQ && cfg.TLSConfig == nil {
-		return nil, kine.ErrPQConfigRequired
+	tlsCfg, err := transportTLS(cfg.TLSConfig, false)
+	if err != nil {
+		return nil, err
 	}
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
-	}
-	var tlsCfg *tls.Config
-	if cfg.TLSConfig != nil {
-		if cfg.PurePQ {
-			tlsCfg = kine.PurePQTLSConfig(cfg.TLSConfig)
-		} else {
-			tlsCfg = kine.PQTLSConfig(cfg.TLSConfig)
-		}
 	}
 
 	c := &ZAPClient{
@@ -501,7 +492,7 @@ func (c *ZAPClient) Apply(ctx context.Context, payload []byte, includeCert bool)
 // ApplyBatch submits payloads atomically over the pipelined Pure-PQ ZAP
 // connection. Multiple goroutines may invoke Apply/ApplyBatch concurrently on
 // the same ZAPClient; all requests pipeline without head-of-line blocking and
-// coalesce into shared Quasar BLS-12-381 + ML-DSA-65 consensus rounds.
+// coalesce into shared Quasar v4 ML-DSA-65 consensus rounds.
 func (c *ZAPClient) ApplyBatch(ctx context.Context, payloads [][]byte, includeCert bool) (ClientApplyResponse, error) {
 	if c.closed.Load() {
 		return ClientApplyResponse{}, ErrClosed

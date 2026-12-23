@@ -167,10 +167,10 @@ func startThreeNodeEngineCluster(
 	smFactory func() StateMachine,
 	withDataDir bool,
 	anchor AnchorObserver,
-) ([]*Quasar, []StateMachine) {
+) ([]*Quasar, []StateMachine, *PurePQClusterPKI) {
 	t.Helper()
 	ids := []string{"q-0", "q-1", "q-2"}
-	pki, err := GeneratePurePQClusterPKI(ids, "")
+	pki, err := GeneratePurePQClusterPKI(append(ids, "sql-supervisor"), "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -240,7 +240,7 @@ func startThreeNodeEngineCluster(
 			t.Fatalf("WaitForLeader %s: %v", eng.Status().NodeID, err)
 		}
 	}
-	return engines, sms
+	return engines, sms, pki
 }
 
 func TestUnifiedEngineBatchAnchorAndFailClosedResync(t *testing.T) {
@@ -256,7 +256,7 @@ func TestUnifiedEngineBatchAnchorAndFailClosedResync(t *testing.T) {
 	disp := NewAsyncAnchorDispatcher(obs, 512)
 	defer disp.Close()
 
-	engines, sms := startThreeNodeEngineCluster(t, func() StateMachine { return newKVSM() }, true, disp)
+	engines, sms, _ := startThreeNodeEngineCluster(t, func() StateMachine { return newKVSM() }, true, disp)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
@@ -326,8 +326,8 @@ func TestUnifiedEngineBatchAnchorAndFailClosedResync(t *testing.T) {
 	if ev.TargetChainID != HanzoNetworkChainID || ev.Height == 0 || ev.Epoch == 0 || ev.StateHash == ([32]byte{}) {
 		t.Fatalf("invalid AnchorEvent: %+v", ev)
 	}
-	if len(ev.Cert.AggregateBLS) == 0 || len(ev.Cert.MLDSASigs) < 2 {
-		t.Fatalf("AnchorEvent missing dual PQ signatures: bls=%d mldsa=%d", len(ev.Cert.AggregateBLS), len(ev.Cert.MLDSASigs))
+	if ev.Cert.Version != certificateVersion || len(ev.Cert.MLDSASigs) < 2 {
+		t.Fatalf("AnchorEvent missing ML-DSA-65 quorum")
 	}
 
 	// 4. Inject corruption on a follower and verify fail-closed StateHash self-healing.
@@ -361,7 +361,7 @@ func TestUnifiedEngineBatchAnchorAndFailClosedResync(t *testing.T) {
 }
 
 func TestUnifiedLeaseStoreAndElectorOverQuasar(t *testing.T) {
-	engines, sms := startThreeNodeEngineCluster(t, func() StateMachine { return NewLeaseStateMachine() }, false, nil)
+	engines, sms, _ := startThreeNodeEngineCluster(t, func() StateMachine { return NewLeaseStateMachine() }, false, nil)
 
 	voters := make([]quasarha.VoterSigner, 3)
 	members := make([]ha.Member, 3)
@@ -525,7 +525,7 @@ func TestNativePipelinedPurePQZAPClient(t *testing.T) {
 	if err != nil || !aresp.OK || len(aresp.Results) != 8 || aresp.Cert == nil {
 		t.Fatalf("ApplyBatch failed: resp=%+v err=%v", aresp, err)
 	}
-	if len(aresp.Cert.AggregateBLS) == 0 || len(aresp.Cert.MLDSASigs) < 2 {
+	if aresp.Cert.Version != certificateVersion || len(aresp.Cert.MLDSASigs) < 2 {
 		t.Fatalf("missing PQ cert in native ZAP reply")
 	}
 

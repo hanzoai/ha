@@ -171,8 +171,7 @@ func startClickHouseReplica(t *testing.T, bin, replicaName string, keeperAddrs [
 
 // TestClickHouseReplicatedMergeTreeOnThreeNodeQuasarKeeper proves a real
 // 2-replica ClickHouse / Hanzo Datastore ReplicatedMergeTree cluster replicates
-// data end-to-end across a 3-node Native Go Quasar Keeper (BLS-12-381 +
-// ML-DSA-65 over Pure-PQ mTLS ZAP) with embedded NuRaft completely disabled.
+// data end-to-end across a 3-node Native Go Quasar Keeper (ML-DSA-65 over Pure-PQ mTLS ZAP) with embedded NuRaft completely disabled.
 func TestClickHouseReplicatedMergeTreeOnThreeNodeQuasarKeeper(t *testing.T) {
 	bin := findDatastoreBinary()
 	if bin == "" {

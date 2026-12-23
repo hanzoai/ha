@@ -187,13 +187,13 @@ func (r *binReader) str() (string, error) {
 // --- Binary codecs for QuasarCert and CommittedEntry (zero base64/JSON overhead) ---
 
 func appendQuasarCert(dst []byte, c *QuasarCert) []byte {
+	dst = append(dst, c.Version)
 	dst = binary.BigEndian.AppendUint32(dst, c.ChainID)
 	dst = binary.BigEndian.AppendUint64(dst, c.Epoch)
 	dst = binary.BigEndian.AppendUint64(dst, c.Height)
 	dst = append(dst, c.PrevHash[:]...)
 	dst = append(dst, c.ValueHash[:]...)
 	dst = appendBytes(dst, c.FinalityDigest)
-	dst = appendBytes(dst, c.AggregateBLS)
 
 	// Deterministic signer ordering for canonical binary encoding.
 	n := len(c.MLDSASigs)
@@ -215,6 +215,9 @@ func appendQuasarCert(dst []byte, c *QuasarCert) []byte {
 func readQuasarCert(r *binReader) (QuasarCert, error) {
 	var c QuasarCert
 	var err error
+	if c.Version, err = r.u8(); err != nil || c.Version != certificateVersion {
+		return c, fmt.Errorf("%w: expected Quasar v4", ErrCertInvalid)
+	}
 	if c.ChainID, err = r.u32(); err != nil {
 		return c, err
 	}
@@ -233,12 +236,12 @@ func readQuasarCert(r *binReader) (QuasarCert, error) {
 	if c.FinalityDigest, err = r.bytesCopy(); err != nil {
 		return c, err
 	}
-	if c.AggregateBLS, err = r.bytesCopy(); err != nil {
-		return c, err
-	}
 	n, err := r.u32()
 	if err != nil {
 		return c, err
+	}
+	if uint64(n) > uint64(len(r.b)-r.pos)/8 {
+		return c, fmt.Errorf("%w: invalid signature count", ErrCertInvalid)
 	}
 	if n > 0 {
 		c.MLDSASigs = make(map[string][]byte, n)
@@ -250,6 +253,9 @@ func readQuasarCert(r *binReader) (QuasarCert, error) {
 			sig, err := r.bytesCopy()
 			if err != nil {
 				return c, err
+			}
+			if _, duplicate := c.MLDSASigs[id]; duplicate || id == "" {
+				return c, fmt.Errorf("%w: invalid signer ID", ErrCertInvalid)
 			}
 			c.MLDSASigs[id] = sig
 		}
@@ -366,13 +372,13 @@ func decodeProposeReq(raw []byte) (proposeReq, error) {
 }
 
 func encodeProposeResp(resp *proposeResp) []byte {
-	dst := make([]byte, 0, 64+len(resp.SigBLS)+len(resp.SigMLDSA))
+	dst := make([]byte, 0, 64+len(resp.SigMLDSA))
 	dst = appendBool(dst, resp.OK)
 	dst = appendString(dst, resp.Err)
 	dst = appendString(dst, resp.NodeID)
 	dst = binary.BigEndian.AppendUint64(dst, resp.Epoch)
 	dst = binary.BigEndian.AppendUint64(dst, resp.Height)
-	dst = appendBytes(dst, resp.SigBLS)
+	dst = append(dst, certificateVersion)
 	dst = appendBytes(dst, resp.SigMLDSA)
 	return dst
 }
@@ -396,8 +402,8 @@ func decodeProposeResp(raw []byte) (proposeResp, error) {
 	if resp.Height, err = r.u64(); err != nil {
 		return resp, err
 	}
-	if resp.SigBLS, err = r.bytesCopy(); err != nil {
-		return resp, err
+	if version, err := r.u8(); err != nil || version != certificateVersion {
+		return resp, fmt.Errorf("%w: expected Quasar v4 vote", ErrCertInvalid)
 	}
 	if resp.SigMLDSA, err = r.bytesCopy(); err != nil {
 		return resp, err
@@ -542,12 +548,12 @@ func decodeViewChangeReq(raw []byte) (viewChangeReq, error) {
 }
 
 func encodeViewChangeResp(resp *viewChangeResp) []byte {
-	dst := make([]byte, 0, 64+len(resp.SigBLS)+len(resp.SigMLDSA))
+	dst := make([]byte, 0, 64+len(resp.SigMLDSA))
 	dst = appendBool(dst, resp.Granted)
 	dst = appendString(dst, resp.NodeID)
 	dst = binary.BigEndian.AppendUint64(dst, resp.Epoch)
 	dst = binary.BigEndian.AppendUint64(dst, resp.Height)
-	dst = appendBytes(dst, resp.SigBLS)
+	dst = append(dst, certificateVersion)
 	dst = appendBytes(dst, resp.SigMLDSA)
 	return dst
 }
@@ -568,8 +574,8 @@ func decodeViewChangeResp(raw []byte) (viewChangeResp, error) {
 	if resp.Height, err = r.u64(); err != nil {
 		return resp, err
 	}
-	if resp.SigBLS, err = r.bytesCopy(); err != nil {
-		return resp, err
+	if version, err := r.u8(); err != nil || version != certificateVersion {
+		return resp, fmt.Errorf("%w: expected Quasar v4 vote", ErrCertInvalid)
 	}
 	if resp.SigMLDSA, err = r.bytesCopy(); err != nil {
 		return resp, err
@@ -774,14 +780,15 @@ func decodeSyncResp(raw []byte) (syncResp, error) {
 	return resp, nil
 }
 
-// computeEntryHash computes a deterministic SHA-256 digest over height,
+// computeEntryHash computes a deterministic SHA-256 digest over previous hash, height,
 // timestamp, single payload, and batch items using a pooled SHA-256 hasher.
-func computeEntryHash(height uint64, tsMs int64, payload []byte, batch [][]byte) [32]byte {
+func computeEntryHash(previous [32]byte, height uint64, tsMs int64, payload []byte, batch [][]byte) [32]byte {
 	h := sha256Pool.Get().(hash.Hash)
 	h.Reset()
 	defer sha256Pool.Put(h)
 
-	_, _ = h.Write([]byte("hanzo/ha/quasar/entry/v1:"))
+	_, _ = h.Write([]byte("hanzo/ha/quasar/entry/v4:"))
+	_, _ = h.Write(previous[:])
 	var hdr [24]byte
 	binary.BigEndian.PutUint64(hdr[0:8], height)
 	binary.BigEndian.PutUint64(hdr[8:16], uint64(tsMs))
@@ -802,7 +809,8 @@ func computeEntryHash(height uint64, tsMs int64, payload []byte, batch [][]byte)
 }
 
 func encodeSnapshotMeta(s *SnapshotMeta) []byte {
-	dst := make([]byte, 0, 88+len(s.Data))
+	dst := make([]byte, 0, 92+len(s.Data))
+	dst = append(dst, "QSS4"...)
 	dst = binary.BigEndian.AppendUint64(dst, s.LastHeight)
 	dst = binary.BigEndian.AppendUint64(dst, s.LastEpoch)
 	dst = append(dst, s.LastHash[:]...)
@@ -812,7 +820,10 @@ func encodeSnapshotMeta(s *SnapshotMeta) []byte {
 }
 
 func decodeSnapshotMeta(raw []byte) (SnapshotMeta, error) {
-	r := binReader{b: raw}
+	if len(raw) < 4 || string(raw[:4]) != "QSS4" {
+		return SnapshotMeta{}, fmt.Errorf("%w: expected Quasar v4 snapshot", ErrCertInvalid)
+	}
+	r := binReader{b: raw[4:]}
 	var s SnapshotMeta
 	var err error
 	if s.LastHeight, err = r.u64(); err != nil {

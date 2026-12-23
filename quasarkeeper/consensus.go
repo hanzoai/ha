@@ -46,12 +46,12 @@ type (
 	CommittedEntry    = quasar.CommittedEntry
 )
 
-// DeriveValidatorKeyPair delegates deterministic BLS+ML-DSA-65 key derivation to quasar.
+// DeriveValidatorKeyPair delegates deterministic ML-DSA-65 key derivation to quasar.
 func DeriveValidatorKeyPair(clusterSeed []byte, nodeID, zapAddr string) (*ValidatorKeyPair, error) {
 	return quasar.DeriveValidatorKeyPair(clusterSeed, nodeID, zapAddr)
 }
 
-// GenerateValidatorKeyPair delegates fresh BLS+ML-DSA-65 key generation to quasar.
+// GenerateValidatorKeyPair delegates fresh ML-DSA-65 key generation to quasar.
 func GenerateValidatorKeyPair(nodeID, zapAddr string) (*ValidatorKeyPair, error) {
 	return quasar.GenerateValidatorKeyPair(nodeID, zapAddr)
 }
@@ -377,7 +377,7 @@ func (e *Engine) EnsureLinearizableRead(ctx context.Context) error {
 	return e.core.EnsureLinearizableRead(ctx)
 }
 
-// VerifyCert delegates dual-layer BLS-12-381 + ML-DSA-65 certificate verification to Quasar.
+// VerifyCert delegates v4 ML-DSA-65 certificate verification to Quasar.
 func (e *Engine) VerifyCert(entry CommittedEntry) error {
 	return e.core.VerifyCert(entry)
 }

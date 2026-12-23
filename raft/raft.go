@@ -8,7 +8,7 @@
 //
 // Services migrating off classical Raft (hashicorp/raft, etcd/raft, NuRaft)
 // keep familiar FSM/Apply/Barrier/Snapshot semantics while inheriting dual-layer
-// post-quantum finality (BLS-12-381 + FIPS 204 ML-DSA-65), Pure-PQ mTLS 1.3 ZAP
+// post-quantum finality (FIPS 204 ML-DSA-65), Pure-PQ mTLS 1.3 ZAP
 // transport (ML-KEM-1024 + ML-DSA-65), group-commit batching, lossless WAL
 // rotation, linearizable ReadIndex, and O(1) incremental StateHash verification
 // with zero duplicated consensus or storage logic.

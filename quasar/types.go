@@ -9,7 +9,7 @@
 // All protocol frontends (ZooKeeper :9181 wire adaptor, Raft drop-in adaptor,
 // and Lease/Fence coordinators for sql, kv, s3, pubsub, git, datastore, zt,
 // cd, and bridge) share ONE verified consensus core:
-//   - Dual-layer post-quantum finality (BLS-12-381 aggregate + FIPS 204 ML-DSA-65)
+//   - Quasar v4 finality with a distinct ML-DSA-65 key per validator
 //   - Pure-PQ mTLS 1.3 ZAP transport (ML-KEM-1024 + ML-DSA-65, lux.network/zap v1.2.14)
 //   - Adaptive group-commit batching with zero-copy binary framing and pooled buffers
 //   - Serialized state transitions (applyMu) and lossless WAL segment rotation
@@ -35,7 +35,6 @@ import (
 	"sync"
 	"time"
 
-	"lux.network/crypto/bls"
 	"lux.network/crypto/mldsa"
 
 	"hanzo.ai/ha/kine"
@@ -50,8 +49,7 @@ var (
 	// ErrQuorumLost is returned fail-closed whenever fewer than Threshold
 	// validators confirm a Quasar commit or epoch transition.
 	ErrQuorumLost = errors.New("quasar: quasar quorum lost (fail-closed)")
-	// ErrCertInvalid is returned when a QuasarCert fails BLS-12-381 or
-	// FIPS 204 ML-DSA-65 quorum verification.
+	// ErrCertInvalid indicates a rejected Quasar certificate.
 	ErrCertInvalid = errors.New("quasar: invalid quasar PQ certificate")
 	// ErrNotLeader is returned internally when a peer is not the active proposer.
 	ErrNotLeader = errors.New("quasar: node is not active quasar proposer")
@@ -59,37 +57,28 @@ var (
 	ErrClosed = errors.New("quasar: engine closed")
 )
 
-// ValidatorIdentity holds a validator's public BLS-12-381 and FIPS 204 ML-DSA-65 keys.
+// ValidatorIdentity holds a validator's public ML-DSA-65 keys.
 type ValidatorIdentity struct {
 	NodeID      string `json:"node_id"`
 	ZAPAddr     string `json:"zap_addr"`
-	BLSPubKey   []byte `json:"bls_pub_key"`
 	MLDSAPubKey []byte `json:"mldsa_pub_key"`
 }
 
-// ValidatorKeyPair holds a validator's private+public BLS-12-381 and FIPS 204 ML-DSA-65 keys.
+// ValidatorKeyPair holds a validator's private+public ML-DSA-65 keys.
 type ValidatorKeyPair struct {
 	NodeID    string
 	ZAPAddr   string
-	BLSSec    *bls.SecretKey
-	BLSPub    *bls.PublicKey
 	MLDSAPriv *mldsa.PrivateKey
 	MLDSAPub  *mldsa.PublicKey
 }
 
-// DeriveValidatorKeyPair deterministically derives a BLS-12-381 and FIPS 204
+// DeriveValidatorKeyPair deterministically derives a FIPS 204
 // ML-DSA-65 keypair for nodeID from a shared cluster seed so all StatefulSet
 // peers independently compute the exact same committed validator set at boot
 // and across restarts.
 func DeriveValidatorKeyPair(clusterSeed []byte, nodeID, zapAddr string) (*ValidatorKeyPair, error) {
 	if len(clusterSeed) == 0 || nodeID == "" {
 		return nil, errors.New("quasar: clusterSeed and nodeID are required")
-	}
-	blsIn := append([]byte("hanzo/quasarkeeper/bls/v1:"+nodeID+":"), clusterSeed...)
-	blsSeed := sha256.Sum256(blsIn)
-	blsSec, err := bls.SecretKeyFromSeed(blsSeed[:])
-	if err != nil {
-		return nil, fmt.Errorf("quasar: derive BLS key: %w", err)
 	}
 	mlIn := append([]byte("hanzo/quasarkeeper/mldsa65/v1:"+nodeID+":"), clusterSeed...)
 	mlSeed := sha256.Sum256(mlIn)
@@ -101,20 +90,14 @@ func DeriveValidatorKeyPair(clusterSeed []byte, nodeID, zapAddr string) (*Valida
 	return &ValidatorKeyPair{
 		NodeID:    nodeID,
 		ZAPAddr:   zapAddr,
-		BLSSec:    blsSec,
-		BLSPub:    blsSec.PublicKey(),
 		MLDSAPriv: mlPriv,
 		MLDSAPub:  mlPub,
 	}, nil
 }
 
-// GenerateValidatorKeyPair generates fresh BLS-12-381 and FIPS 204 ML-DSA-65
+// GenerateValidatorKeyPair generates fresh ML-DSA-65
 // keypairs for one Quasar validator.
 func GenerateValidatorKeyPair(nodeID, zapAddr string) (*ValidatorKeyPair, error) {
-	blsSec, err := bls.NewSecretKey()
-	if err != nil {
-		return nil, fmt.Errorf("quasar: generate BLS key: %w", err)
-	}
 	mlPriv, err := mldsa.GenerateKey(rand.Reader, mldsa.MLDSA65)
 	if err != nil {
 		return nil, fmt.Errorf("quasar: generate ML-DSA-65 key: %w", err)
@@ -123,8 +106,6 @@ func GenerateValidatorKeyPair(nodeID, zapAddr string) (*ValidatorKeyPair, error)
 	return &ValidatorKeyPair{
 		NodeID:    nodeID,
 		ZAPAddr:   zapAddr,
-		BLSSec:    blsSec,
-		BLSPub:    blsSec.PublicKey(),
 		MLDSAPriv: mlPriv,
 		MLDSAPub:  mlPub,
 	}, nil
@@ -135,9 +116,47 @@ func (k *ValidatorKeyPair) Identity() ValidatorIdentity {
 	return ValidatorIdentity{
 		NodeID:      k.NodeID,
 		ZAPAddr:     k.ZAPAddr,
-		BLSPubKey:   bls.PublicKeyToCompressedBytes(k.BLSPub),
 		MLDSAPubKey: append([]byte(nil), k.MLDSAPub.Bytes()...),
 	}
+}
+
+// transportTLS is shared by validators and native ZAP clients. Peers must
+// authenticate with the declared fleet PKI, including after reconnection.
+func transportTLS(base *tls.Config, server bool) (*tls.Config, error) {
+	if base == nil || base.InsecureSkipVerify || base.RootCAs == nil || len(base.Certificates) == 0 ||
+		base.GetConfigForClient != nil || base.GetCertificate != nil || base.GetClientCertificate != nil ||
+		(server && base.ClientCAs == nil) {
+		return nil, kine.ErrPQConfigRequired
+	}
+	for _, pair := range base.Certificates {
+		if len(pair.Certificate) == 0 || pair.PrivateKey == nil {
+			return nil, kine.ErrPQConfigRequired
+		}
+		leaf, err := x509.ParseCertificate(pair.Certificate[0])
+		if err != nil || !validPeer(leaf) {
+			return nil, kine.ErrNonPQCertificate
+		}
+	}
+	cfg := kine.PurePQTLSConfig(base)
+	cfg.SessionTicketsDisabled = true
+	cfg.MaxVersion = tls.VersionTLS13
+	if server {
+		cfg.ClientAuth = tls.RequireAndVerifyClientCert
+	}
+	check := cfg.VerifyConnection
+	cfg.VerifyConnection = func(cs tls.ConnectionState) error {
+		if len(cs.VerifiedChains) == 0 || len(cs.PeerCertificates) == 0 || !validPeer(cs.PeerCertificates[0]) {
+			return kine.ErrNonPQCertificate
+		}
+		return check(cs)
+	}
+	return cfg, nil
+}
+
+func validPeer(cert *x509.Certificate) bool {
+	key, ok := cert.PublicKey.(*stdmldsa.PublicKey)
+	return ok && key.Parameters() == stdmldsa.MLDSA65() &&
+		(cert.SignatureAlgorithm == x509.MLDSA65 || cert.SignatureAlgorithm == x509.MLDSA87)
 }
 
 // PurePQClusterPKI holds a 100% post-quantum FIPS 204 ML-DSA-65 CA and per-node
@@ -245,17 +264,15 @@ func (p *PurePQClusterPKI) NodeTLSConfig(nodeID string) (*tls.Config, error) {
 	return kine.PurePQTLSConfig(base), nil
 }
 
-// QuasarCert is a verifiable dual-layer post-quantum finality certificate:
-//   - Layer 1: Aggregated BLS-12-381 signature over luxquasar.QuasarFinalityMessage
-//   - Layer 2: Independent FIPS 204 ML-DSA-65 signatures from >= Threshold validators
+// QuasarCert binds a versioned ML-DSA-65 quorum to one committed entry.
 type QuasarCert struct {
+	Version        uint8             `json:"version"`
 	ChainID        uint32            `json:"chain_id"`
 	Epoch          uint64            `json:"epoch"`
 	Height         uint64            `json:"height"`
 	PrevHash       [32]byte          `json:"prev_hash"`
 	ValueHash      [32]byte          `json:"value_hash"`
 	FinalityDigest []byte            `json:"finality_digest"`
-	AggregateBLS   []byte            `json:"aggregate_bls"`
 	MLDSASigs      map[string][]byte `json:"mldsa_sigs"`
 }
 
@@ -421,8 +438,8 @@ type Config struct {
 	Keys              *ValidatorKeyPair
 	Validators        []ValidatorIdentity
 	StateMachine      StateMachine
-	TLSConfig         *tls.Config // wrapped with kine.PurePQTLSConfig when PurePQ is true
-	PurePQ            bool        // require Pure-PQ mTLS 1.3 (ML-KEM-1024 + ML-DSA-65)
+	TLSConfig         *tls.Config
+	PurePQ            bool // Always enforced for network connections.
 	DataDir           string
 	HeartbeatInterval time.Duration
 	ElectionTimeout   time.Duration

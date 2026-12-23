@@ -5,7 +5,7 @@
 
 // Command quasarkeeper runs a Native Go Quasar Keeper node speaking the
 // ZooKeeper / ClickHouse Keeper binary protocol (:9181) backed directly by
-// Lux Quasar post-quantum consensus (BLS-12-381 + ML-DSA-65 over Pure-PQ ZAP).
+// Lux Quasar post-quantum consensus (ML-DSA-65 over Pure-PQ ZAP).
 // Zero Raft, zero NuRaft, zero etcd-raft.
 package main
 
@@ -60,7 +60,7 @@ func runServer(args []string) {
 		keyFile       = fs.String("tls-key", envOr("QUASAR_KEEPER_TLS_KEY", ""), "ML-DSA-65 leaf key PEM for Pure-PQ mTLS ZAP")
 		caFile        = fs.String("tls-ca", envOr("QUASAR_KEEPER_TLS_CA", ""), "ML-DSA-65 CA bundle PEM for Pure-PQ mTLS ZAP")
 		tlsServerName = fs.String("tls-server-name", envOr("QUASAR_KEEPER_TLS_SERVER_NAME", "hanzo-pq-zap.internal"), "TLS ServerName verified on peer ML-DSA-65 certificates")
-		seedFile      = fs.String("cluster-seed-file", envOr("QUASAR_KEEPER_CLUSTER_SEED_FILE", ""), "file whose SHA-256 derives deterministic BLS+ML-DSA-65 validator keys (defaults to --tls-key)")
+		seedFile      = fs.String("cluster-seed-file", envOr("QUASAR_KEEPER_CLUSTER_SEED_FILE", ""), "file whose SHA-256 derives deterministic ML-DSA-65 validator keys (defaults to --tls-key)")
 		purePQ        = fs.Bool("pure-pq", envOr("QUASAR_KEEPER_PURE_PQ", "true") != "false", "require Pure-PQ mTLS 1.3 (ML-KEM-1024 + ML-DSA-65) on ZAP")
 	)
 	_ = fs.Parse(args)
@@ -285,7 +285,7 @@ func runServer(args []string) {
 		"http_addr", *httpAddr,
 		"validators", len(validators),
 		"pure_pq", *purePQ,
-		"consensus", "Quasar(BLS-12-381+ML-DSA-65)",
+		"consensus", "Quasar-v4(ML-DSA-65)",
 	)
 
 	sigCh := make(chan os.Signal, 1)

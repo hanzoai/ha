@@ -376,7 +376,7 @@ func TestQuasarKeeperOpsMultiWatchesAndEphemerals(t *testing.T) {
 			t.Fatalf("node %d isro = %q, want rw", i, got)
 		}
 		mntr := sendFourLetterWord(t, srv.Addr(), "mntr")
-		if !strings.Contains(mntr, "zk_quasar_pure_pq\ttrue") || !strings.Contains(mntr, "BLS-12-381+ML-DSA-65") {
+		if !strings.Contains(mntr, "zk_quasar_pure_pq\ttrue") || !strings.Contains(mntr, "Quasar-v4(ML-DSA-65)/ZAP-MLKEM1024") {
 			t.Fatalf("node %d mntr missing Quasar PQ telemetry:\n%s", i, mntr)
 		}
 	}
@@ -639,12 +639,10 @@ func TestQuasarCertVerificationRejectsTampering(t *testing.T) {
 		t.Fatalf("valid QuasarCert failed verification: %v", err)
 	}
 
-	// Tamper 1 bit in AggregateBLS -> must reject!
-	badBLS := entry
-	badBLS.Cert.AggregateBLS = append([]byte(nil), entry.Cert.AggregateBLS...)
-	badBLS.Cert.AggregateBLS[0] ^= 0x01
-	if err := eng.VerifyCert(badBLS); err == nil {
-		t.Fatal("VerifyCert accepted tampered BLS-12-381 signature")
+	badVersion := entry
+	badVersion.Cert.Version = 1
+	if err := eng.VerifyCert(badVersion); err == nil {
+		t.Fatal("VerifyCert accepted a certificate for a different version")
 	}
 
 	// Tamper 1 bit in one ML-DSA-65 signature -> must reject!
@@ -753,8 +751,7 @@ func TestDeriveKeysAndExportImportBatchMigration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Equal(k1a.Identity().BLSPubKey, k1b.Identity().BLSPubKey) ||
-		!bytes.Equal(k1a.Identity().MLDSAPubKey, k1b.Identity().MLDSAPubKey) {
+	if !bytes.Equal(k1a.Identity().MLDSAPubKey, k1b.Identity().MLDSAPubKey) {
 		t.Fatal("DeriveValidatorKeyPair is not deterministic")
 	}
 
