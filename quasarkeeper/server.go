@@ -559,7 +559,7 @@ func (s *Server) handleFourLetterWord(conn net.Conn, cmd string) {
 		out = b.String()
 	case "stat", "srvr":
 		out = fmt.Sprintf(
-			"Hanzo Quasar Keeper v1.0.0 (Quasar BLS-12-381+ML-DSA-65 / Pure-PQ ZAP, ZERO Raft)\n"+
+			"Hanzo Quasar Keeper v1.0.0 (Quasar ML-DSA-65 / Pure-PQ ZAP, ZERO Raft)\n"+
 				"Received: %d\nSent: %d\nConnections: %d\nOutstanding: 0\n"+
 				"Zxid: 0x%x\nMode: %s\nNode count: %d\nQuasar epoch: %d\nQuasar height: %d\n",
 			s.packetsRecv.Load(), s.packetsSent.Load(), aliveConns,

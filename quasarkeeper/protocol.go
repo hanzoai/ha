@@ -5,7 +5,7 @@
 
 // Package quasarkeeper implements a native Go ZooKeeper / ClickHouse Keeper
 // wire-protocol server backed directly by Lux Quasar post-quantum consensus
-// (BLS-12-381 + FIPS 204 ML-DSA-65 over Pure-PQ mTLS ZAP) with zero Raft.
+// (FIPS 204 ML-DSA-65 votes over Pure-PQ mTLS ZAP) with zero Raft.
 package quasarkeeper
 
 import (
