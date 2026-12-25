@@ -56,7 +56,7 @@ func makeBenchKineStore(b *testing.B) *Store {
 }
 
 // BenchmarkKineElector_Acquire measures lease.Elector bootstrap acquisition
-// through kine.Store (JSON marshal + etcd v3 KV.Txn ModRevision CAS), both
+// through kine.Store (JSON marshal + native ZAP ModRevision CAS), both
 // plain and with 3-of-4 Quasar ML-DSA-65 certification.
 func BenchmarkKineElector_Acquire(b *testing.B) {
 	ctx := context.Background()
@@ -108,7 +108,7 @@ func BenchmarkKineElector_Acquire(b *testing.B) {
 
 // BenchmarkKineElector_Renew measures steady-state lease renewal through
 // kine.Store (Get + JSON unmarshal + optional Quasar ML-DSA-65 verify/sign +
-// JSON marshal + etcd v3 KV.Txn ModRevision CAS).
+// JSON marshal + native ZAP ModRevision CAS).
 func BenchmarkKineElector_Renew(b *testing.B) {
 	ctx := context.Background()
 	self := ha.Member{ID: "evo", Addr: "10.0.0.1:5432"}

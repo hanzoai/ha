@@ -3,13 +3,14 @@
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 
-// Package kine provides Hanzo HA v1's Kubernetes compatibility adapter over
-// hanzoai/kine (etcd v3 gRPC KV.Txn ModRevision CAS backed by Quasar+ZAP).
+// Package kine provides Hanzo HA v1's Pure-PQ TLS 1.3 helpers and native
+// binary ZAP ModRevision-CAS lease.Store client (zero gRPC, zero protobuf,
+// zero etcd client dependency).
 //
-// Canonical coordination lives in github.com/hanzoai/ha (backed by native Lux
-// Quasar consensus in lux.network/consensus/protocol/quasar). hanzoai/kine
-// is retained as the Kubernetes API compatibility adapter; this package bridges
-// kine's etcd v3 Txn CAS surface onto lease.Store cleanly.
+// Canonical coordination lives in hanzo.ai/ha (backed by native Lux Quasar
+// consensus over Pure-PQ ZAP in lux.network/zap). This package exposes
+// Pure-PQ TLS 1.3 (ML-KEM-1024 + FIPS 204 ML-DSA) helpers and a native ZAP
+// KV.Txn/CAS Store implementing lease.Store cleanly.
 package kine
 
 import (
@@ -23,9 +24,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unsafe"
-
-	clientv3 "go.etcd.io/etcd/client/v3"
 
 	"hanzo.ai/ha/lease"
 )
@@ -136,26 +134,16 @@ func PurePQTLSConfig(base *tls.Config) *tls.Config {
 }
 
 const (
-	defaultDialTimeout      = 1500 * time.Millisecond
-	defaultRPCTimeout       = 1500 * time.Millisecond
-	defaultKeepAliveTime    = 10 * time.Second
-	defaultKeepAliveTimeout = 2 * time.Second
+	defaultDialTimeout = 1500 * time.Millisecond
+	defaultRPCTimeout  = 1500 * time.Millisecond
 )
 
-// KVClient is the minimal etcd v3 KV interface required by Store, satisfied
-// directly by *clientv3.Client and mockable in unit tests without live gRPC.
-type KVClient interface {
-	Get(ctx context.Context, key string, opts ...clientv3.OpOption) (*clientv3.GetResponse, error)
-	Txn(ctx context.Context) clientv3.Txn
-	Close() error
-}
-
-// Config configures a Kine compatibility Store.
+// Config configures a native ZAP KV Store.
 type Config struct {
 	Endpoints   []string
 	DialTimeout time.Duration
 	RPCTimeout  time.Duration
-	// TLSConfig enables TLS for etcd v3 / kine gRPC connections. Whenever non-nil,
+	// TLSConfig enables TLS for native ZAP KV connections. Whenever non-nil,
 	// NewStore wraps it with PurePQTLSConfig (when PurePQ is true) or PQTLSConfig
 	// (TLS 1.3, ML-KEM-1024 key exchange only).
 	TLSConfig *tls.Config
@@ -168,14 +156,13 @@ type Config struct {
 	// When true, NewStore wraps TLSConfig with PurePQTLSConfig and fails closed
 	// with ErrPQConfigRequired if TLSConfig is nil (and Dial is nil).
 	PurePQ bool
-	// Dial optionally overrides etcd v3 client creation (useful for tests or custom TLS).
+	// Dial optionally overrides native ZAP KV client creation (useful for tests).
 	Dial func(endpoints []string, dialTimeout time.Duration) (KVClient, error)
 }
 
-// Store implements lease.Store against a hanzoai/kine (or etcd v3) endpoint set.
-// Because kine implements Kubernetes-compatible Txn CAS on ModRevision (and does
-// not require etcd LeaseKeepAlive), lease liveness is enforced via TTL-checked
-// JSON timestamps committed atomically with ModRevision CAS.
+// Store implements lease.Store against a native binary ZAP KV endpoint set.
+// Lease liveness is enforced via TTL-checked JSON timestamps committed
+// atomically with ModRevision CAS over native ZAP framing (zero gRPC).
 type Store struct {
 	endpoints   []string
 	dialTimeout time.Duration
@@ -188,7 +175,7 @@ type Store struct {
 	client KVClient
 }
 
-// NewStore creates a Kine-backed lease.Store for the given endpoints.
+// NewStore creates a native ZAP-backed lease.Store for the given endpoints.
 func NewStore(cfg Config) *Store {
 	clean := make([]string, 0, len(cfg.Endpoints))
 	for _, ep := range cfg.Endpoints {
@@ -222,18 +209,10 @@ func NewStore(cfg Config) *Store {
 			initErr = ErrPQConfigRequired
 		} else {
 			dialFn = func(endpoints []string, dt time.Duration) (KVClient, error) {
-				var tlsCfg *tls.Config
-				if pqTLS != nil {
-					tlsCfg = pqTLS.Clone()
+				if len(endpoints) == 0 {
+					return nil, errors.New("kine: no endpoints configured")
 				}
-				return clientv3.New(clientv3.Config{
-					Endpoints:            endpoints,
-					DialTimeout:          dt,
-					DialKeepAliveTime:    defaultKeepAliveTime,
-					DialKeepAliveTimeout: defaultKeepAliveTimeout,
-					PermitWithoutStream:  true,
-					TLS:                  tlsCfg,
-				})
+				return DialZAPKVClient(endpoints[0], dt, pqTLS)
 			}
 		}
 	}
@@ -268,8 +247,8 @@ func (s *Store) getClient() (KVClient, error) {
 	if len(s.endpoints) == 0 {
 		return nil, errors.New("kine: no endpoints configured")
 	}
-	// Dial only the leading endpoint so etcd's round_robin balancer cannot keep
-	// sending RPCs to a stalled peer after rotateAndReset pins a healthy one.
+	// Dial only the leading endpoint so rotateAndReset pins a healthy peer
+	// rather than balancing onto a stalled one.
 	cli, err := s.dialFn([]string{s.endpoints[0]}, s.dialTimeout)
 	if err != nil {
 		return nil, err
@@ -289,7 +268,7 @@ func (s *Store) resetClient() {
 
 // rotateAndReset closes the current client and rotates the leading endpoint to
 // the back of the list so the next dial prefers a healthy quorum peer rather
-// than repeatedly timing out against a stalled local kine endpoint.
+// than repeatedly timing out against a stalled local endpoint.
 func (s *Store) rotateAndReset() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -302,10 +281,10 @@ func (s *Store) rotateAndReset() {
 	}
 }
 
-// Close shuts down the underlying etcd v3 / kine gRPC connection.
+// Close shuts down the underlying native ZAP KV connection.
 func (s *Store) Close() { s.resetClient() }
 
-// Get reads the current lease record for key from hanzoai/kine. When multiple
+// Get reads the current lease record for key over native ZAP. When multiple
 // quorum endpoints are configured and the leading endpoint fails or times out,
 // Get rotates to the next endpoint and retries within the same call.
 func (s *Store) Get(ctx context.Context, key string) (lease.Record, error) {
@@ -316,8 +295,8 @@ func (s *Store) Get(ctx context.Context, key string) (lease.Record, error) {
 		attempts = 1
 	}
 	var (
-		resp *clientv3.GetResponse
-		err  error
+		kv  KVRecord
+		err error
 	)
 	for i := 0; i < attempts; i++ {
 		if ctx.Err() != nil {
@@ -333,7 +312,7 @@ func (s *Store) Get(ctx context.Context, key string) (lease.Record, error) {
 			continue
 		}
 		rctx, cancel := context.WithTimeout(ctx, s.rpcTimeout)
-		resp, err = cli.Get(rctx, key)
+		kv, err = cli.Get(rctx, key)
 		cancel()
 		if err == nil {
 			break
@@ -343,11 +322,11 @@ func (s *Store) Get(ctx context.Context, key string) (lease.Record, error) {
 	if err != nil {
 		return lease.Record{}, err
 	}
-	if len(resp.Kvs) == 0 {
+	if !kv.Exists || len(kv.Value) == 0 {
 		return lease.Record{Exists: false}, nil
 	}
 	var wl lease.WriterLease
-	if err := json.Unmarshal(resp.Kvs[0].Value, &wl); err != nil {
+	if err := json.Unmarshal(kv.Value, &wl); err != nil {
 		return lease.Record{}, fmt.Errorf("kine: unmarshal lease %q: %w", key, err)
 	}
 	if wl.Key == "" {
@@ -355,7 +334,7 @@ func (s *Store) Get(ctx context.Context, key string) (lease.Record, error) {
 	}
 	return lease.Record{
 		Lease:  wl,
-		ModRev: resp.Kvs[0].ModRevision,
+		ModRev: kv.ModRevision,
 		Exists: true,
 	}, nil
 }
@@ -417,19 +396,7 @@ func marshalWriterLease(l lease.WriterLease) ([]byte, error) {
 	return buf, nil
 }
 
-// bytesToImmutableString converts a freshly allocated, never-mutated byte
-// slice into a string without copying (safe because clientv3.OpPut copies it
-// into []byte immediately and the caller drops payload).
-func bytesToImmutableString(b []byte) string {
-	if len(b) == 0 {
-		return ""
-	}
-	return unsafe.String(unsafe.SliceData(b), len(b))
-}
-
-// Create executes a kine-compatible create transaction:
-//
-//	If(ModRevision(key) == 0).Then(OpPut(key, json))
+// Create executes a native ZAP create transaction (iff ModRevision == 0).
 func (s *Store) Create(ctx context.Context, key string, next lease.WriterLease) (bool, lease.Record, error) {
 	cli, err := s.getClient()
 	if err != nil {
@@ -442,20 +409,26 @@ func (s *Store) Create(ctx context.Context, key string, next lease.WriterLease) 
 	}
 	rctx, cancel := context.WithTimeout(ctx, s.rpcTimeout)
 	defer cancel()
-	resp, err := cli.Txn(rctx).
-		If(clientv3.Compare(clientv3.ModRevision(key), "=", 0)).
-		Then(clientv3.OpPut(key, bytesToImmutableString(payload))).
-		Commit()
+	succeeded, curKV, err := cli.Create(rctx, key, payload)
 	if err != nil {
 		s.rotateAndReset()
 		return false, lease.Record{}, err
 	}
-	if resp.Succeeded {
-		modRev := int64(1)
-		if resp.Header != nil && resp.Header.Revision > 0 {
-			modRev = resp.Header.Revision
+	if succeeded {
+		modRev := curKV.ModRevision
+		if modRev <= 0 {
+			modRev = 1
 		}
 		return true, lease.Record{Lease: next, ModRev: modRev, Exists: true}, nil
+	}
+	if curKV.Exists && len(curKV.Value) > 0 {
+		var cur lease.WriterLease
+		if err := json.Unmarshal(curKV.Value, &cur); err == nil {
+			if cur.Key == "" {
+				cur.Key = key
+			}
+			return false, lease.Record{Lease: cur, ModRev: curKV.ModRevision, Exists: true}, nil
+		}
 	}
 	cur, err := s.Get(ctx, key)
 	if err != nil {
@@ -464,9 +437,7 @@ func (s *Store) Create(ctx context.Context, key string, next lease.WriterLease) 
 	return false, cur, nil
 }
 
-// CompareAndSwap executes a kine-compatible atomic CAS transaction:
-//
-//	If(ModRevision(key) == expectedModRev).Then(OpPut(key, json)).Else(OpGet(key))
+// CompareAndSwap executes a native ZAP atomic ModRevision CAS transaction.
 func (s *Store) CompareAndSwap(ctx context.Context, key string, expectedModRev int64, next lease.WriterLease) (bool, lease.Record, error) {
 	cli, err := s.getClient()
 	if err != nil {
@@ -479,30 +450,25 @@ func (s *Store) CompareAndSwap(ctx context.Context, key string, expectedModRev i
 	}
 	rctx, cancel := context.WithTimeout(ctx, s.rpcTimeout)
 	defer cancel()
-	resp, err := cli.Txn(rctx).
-		If(clientv3.Compare(clientv3.ModRevision(key), "=", expectedModRev)).
-		Then(clientv3.OpPut(key, bytesToImmutableString(payload))).
-		Else(clientv3.OpGet(key)).
-		Commit()
+	succeeded, curKV, err := cli.CompareAndSwap(rctx, key, expectedModRev, payload)
 	if err != nil {
 		s.rotateAndReset()
 		return false, lease.Record{}, err
 	}
-	if resp.Succeeded {
-		modRev := expectedModRev + 1
-		if resp.Header != nil && resp.Header.Revision > 0 {
-			modRev = resp.Header.Revision
+	if succeeded {
+		modRev := curKV.ModRevision
+		if modRev <= 0 {
+			modRev = expectedModRev + 1
 		}
 		return true, lease.Record{Lease: next, ModRev: modRev, Exists: true}, nil
 	}
-	if len(resp.Responses) > 0 && resp.Responses[0].GetResponseRange() != nil && len(resp.Responses[0].GetResponseRange().Kvs) > 0 {
-		kv := resp.Responses[0].GetResponseRange().Kvs[0]
+	if curKV.Exists && len(curKV.Value) > 0 {
 		var cur lease.WriterLease
-		if err := json.Unmarshal(kv.Value, &cur); err == nil {
+		if err := json.Unmarshal(curKV.Value, &cur); err == nil {
 			if cur.Key == "" {
 				cur.Key = key
 			}
-			return false, lease.Record{Lease: cur, ModRev: kv.ModRevision, Exists: true}, nil
+			return false, lease.Record{Lease: cur, ModRev: curKV.ModRevision, Exists: true}, nil
 		}
 	}
 	cur, err := s.Get(ctx, key)

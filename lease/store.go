@@ -67,8 +67,8 @@ type Record struct {
 }
 
 // Store abstracts linearizable/quorum CAS storage for writer leases.
-// Implemented by QuorumStore (multi-peer CFT/BFT), kine.Store (hanzoai/kine
-// etcd v3 KV.Txn adapter), and MemoryStore (in-process/testing).
+// Implemented by QuorumStore (multi-peer CFT/BFT), kine.Store (native ZAP
+// ModRevision CAS adapter), quasar.LeaseStore, hanzodlease.Store, and MemoryStore.
 type Store interface {
 	Get(ctx context.Context, key string) (Record, error)
 	Create(ctx context.Context, key string, next WriterLease) (bool, Record, error)

@@ -22,121 +22,51 @@ import (
 	"testing"
 	"time"
 
-	pb "go.etcd.io/etcd/api/v3/etcdserverpb"
-	mvccpb "go.etcd.io/etcd/api/v3/mvccpb"
-	clientv3 "go.etcd.io/etcd/client/v3"
-
 	"hanzo.ai/ha"
 	"hanzo.ai/ha/lease"
 )
 
-// fakeKineClient simulates hanzoai/kine's etcd v3 KV.Txn ModRevision CAS semantics in-memory.
+// fakeKineClient simulates native ZAP ModRevision CAS semantics in-memory.
 type fakeKineClient struct {
 	mu      sync.Mutex
-	rev     int64
-	kvs     map[string]*mvccpb.KeyValue
+	backend *MemoryKVBackend
 	failErr error
 }
 
 func newFakeKineClient() *fakeKineClient {
-	return &fakeKineClient{kvs: make(map[string]*mvccpb.KeyValue)}
+	return &fakeKineClient{backend: NewMemoryKVBackend()}
 }
 
 func (f *fakeKineClient) Close() error { return nil }
 
-func (f *fakeKineClient) Get(_ context.Context, key string, _ ...clientv3.OpOption) (*clientv3.GetResponse, error) {
+func (f *fakeKineClient) Get(ctx context.Context, key string) (KVRecord, error) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
-	if f.failErr != nil {
-		return nil, f.failErr
+	fail := f.failErr
+	f.mu.Unlock()
+	if fail != nil {
+		return KVRecord{}, fail
 	}
-	kv, ok := f.kvs[key]
-	if !ok {
-		return &clientv3.GetResponse{Header: &pb.ResponseHeader{Revision: f.rev}}, nil
-	}
-	cp := *kv
-	return &clientv3.GetResponse{
-		Header: &pb.ResponseHeader{Revision: f.rev},
-		Kvs:    []*mvccpb.KeyValue{&cp},
-	}, nil
+	return f.backend.Get(ctx, key)
 }
 
-func (f *fakeKineClient) Txn(_ context.Context) clientv3.Txn {
-	return &fakeTxn{c: f}
+func (f *fakeKineClient) Create(ctx context.Context, key string, value []byte) (bool, KVRecord, error) {
+	f.mu.Lock()
+	fail := f.failErr
+	f.mu.Unlock()
+	if fail != nil {
+		return false, KVRecord{}, fail
+	}
+	return f.backend.Create(ctx, key, value)
 }
 
-type fakeTxn struct {
-	c      *fakeKineClient
-	cmps   []clientv3.Cmp
-	thenOp []clientv3.Op
-	elseOp []clientv3.Op
-}
-
-func (t *fakeTxn) If(cs ...clientv3.Cmp) clientv3.Txn { t.cmps = append(t.cmps, cs...); return t }
-func (t *fakeTxn) Then(ops ...clientv3.Op) clientv3.Txn {
-	t.thenOp = append(t.thenOp, ops...)
-	return t
-}
-func (t *fakeTxn) Else(ops ...clientv3.Op) clientv3.Txn {
-	t.elseOp = append(t.elseOp, ops...)
-	return t
-}
-
-func (t *fakeTxn) Commit() (*clientv3.TxnResponse, error) {
-	t.c.mu.Lock()
-	defer t.c.mu.Unlock()
-	if t.c.failErr != nil {
-		return nil, t.c.failErr
+func (f *fakeKineClient) CompareAndSwap(ctx context.Context, key string, expectedModRev int64, value []byte) (bool, KVRecord, error) {
+	f.mu.Lock()
+	fail := f.failErr
+	f.mu.Unlock()
+	if fail != nil {
+		return false, KVRecord{}, fail
 	}
-	matched := true
-	for _, cmp := range t.cmps {
-		key := string(cmp.Key)
-		var modRev int64
-		if kv, ok := t.c.kvs[key]; ok {
-			modRev = kv.ModRevision
-		}
-		expectedMod := int64(0)
-		if u, ok := cmp.TargetUnion.(*pb.Compare_ModRevision); ok && u != nil {
-			expectedMod = u.ModRevision
-		}
-		if modRev != expectedMod {
-			matched = false
-			break
-		}
-	}
-	resp := &clientv3.TxnResponse{
-		Header:    &pb.ResponseHeader{Revision: t.c.rev},
-		Succeeded: matched,
-	}
-	if matched {
-		for _, op := range t.thenOp {
-			if op.IsPut() {
-				t.c.rev++
-				key := string(op.KeyBytes())
-				t.c.kvs[key] = &mvccpb.KeyValue{
-					Key:         []byte(key),
-					Value:       append([]byte(nil), op.ValueBytes()...),
-					ModRevision: t.c.rev,
-				}
-				resp.Header.Revision = t.c.rev
-			}
-		}
-		return resp, nil
-	}
-	for _, op := range t.elseOp {
-		if op.IsGet() {
-			key := string(op.KeyBytes())
-			rr := &pb.RangeResponse{}
-			if kv, ok := t.c.kvs[key]; ok {
-				cp := *kv
-				rr.Kvs = []*mvccpb.KeyValue{&cp}
-			}
-			resp.Responses = append(resp.Responses, &pb.ResponseOp{
-				Response: &pb.ResponseOp_ResponseRange{ResponseRange: rr},
-			})
-		}
-	}
-	return resp, nil
+	return f.backend.CompareAndSwap(ctx, key, expectedModRev, value)
 }
 
 func TestKineStoreCreateCASAndElectorIntegration(t *testing.T) {
@@ -198,20 +128,24 @@ type failoverKVClient struct {
 	val      []byte
 }
 
-func (f *failoverKVClient) Get(ctx context.Context, key string, opts ...clientv3.OpOption) (*clientv3.GetResponse, error) {
+func (f *failoverKVClient) Get(_ context.Context, key string) (KVRecord, error) {
 	if f.fail {
-		return nil, context.DeadlineExceeded
+		return KVRecord{}, context.DeadlineExceeded
 	}
-	return &clientv3.GetResponse{
-		Kvs: []*mvccpb.KeyValue{{
-			Key:         []byte(key),
-			Value:       f.val,
-			ModRevision: 7,
-		}},
+	return KVRecord{
+		Key:         key,
+		Value:       f.val,
+		ModRevision: 7,
+		Exists:      true,
 	}, nil
 }
-func (f *failoverKVClient) Txn(ctx context.Context) clientv3.Txn { return nil }
-func (f *failoverKVClient) Close() error                         { return nil }
+func (f *failoverKVClient) Create(_ context.Context, _ string, _ []byte) (bool, KVRecord, error) {
+	return false, KVRecord{}, nil
+}
+func (f *failoverKVClient) CompareAndSwap(_ context.Context, _ string, _ int64, _ []byte) (bool, KVRecord, error) {
+	return false, KVRecord{}, nil
+}
+func (f *failoverKVClient) Close() error { return nil }
 
 func TestKineStoreGetRotatesPastStalledEndpoint(t *testing.T) {
 	wl := lease.WriterLease{
