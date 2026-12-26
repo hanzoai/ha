@@ -24,13 +24,13 @@ import (
 )
 
 const (
-	outboxWALFileName    = "anchor.outbox.wal"
-	outboxCursorFileName = "anchor.outbox.cursor"
-	outboxWALMagic       = uint32(0x515A414F) // "QZAO"
-	outboxCursorMagic    = uint32(0x515A4143) // "QZAC"
-	outboxCursorRecLen   = 48                 // [magic:4][crc32:4][seq:8][receiptID:32]
+	outboxWALFileName     = "anchor.outbox.wal"
+	outboxCursorFileName  = "anchor.outbox.cursor"
+	outboxWALMagic        = uint32(0x515A414F) // "QZAO"
+	outboxCursorMagic     = uint32(0x515A4143) // "QZAC"
+	outboxCursorRecLen    = 48                 // [magic:4][crc32:4][seq:8][receiptID:32]
 	outboxCursorSyncBatch = 32
-	maxOutboxRecordLen   = 16 * 1024 * 1024
+	maxOutboxRecordLen    = 16 * 1024 * 1024
 
 	// ZAPOpAnchorOutboxRecord is the native binary ZAP opcode wrapping each
 	// persisted economic/PoAI anchor receipt in the append-only outbox WAL.
@@ -89,13 +89,16 @@ func (s observerSettler) Settle(_ context.Context, _ [32]byte, event AnchorEvent
 
 // OutboxStats reports durable outbox delivery and idempotency counters.
 type OutboxStats struct {
-	Enqueued     uint64
-	Settled      uint64
-	Deduplicated uint64
-	Retries      uint64
-	Dropped      uint64 // always 0 — lossy drops are forbidden
-	Pending      int
-	SettledSeq   uint64
+	Enqueued         uint64
+	Settled          uint64
+	Deduplicated     uint64
+	DuplicateAcks    uint64
+	Retries          uint64
+	BackpressureHits uint64
+	Dropped          uint64 // always 0 — lossy drops are forbidden
+	Pending          int
+	Saturated        bool
+	SettledSeq       uint64
 }
 
 // DurableOutboxConfig configures a DurableAnchorOutbox.
@@ -109,7 +112,17 @@ type DurableOutboxConfig struct {
 	Settler AnchorSettler
 	// Observer is an optional fallback when Settler is nil.
 	Observer AnchorObserver
-	// InitialBackoff and MaxBackoff bound retry delays on settlement failure.
+	// SoftCapacity is the optional backpressure watermark (default 256).
+	// Exceeding SoftCapacity NEVER drops receipts; it increments BackpressureHits
+	// and fires OnBackpressure reactively.
+	SoftCapacity int
+	// OnBackpressure is invoked reactively whenever pending count >= SoftCapacity.
+	OnBackpressure func(pending int, softCapacity int)
+	// ReactiveOnly disables timer-based retry backoff completely: on settlement
+	// error (e.g. L1 partition), the worker parks on the reactive notify channel
+	// until TriggerFlush / NotifyReconnected / Ack / Enqueue wakes it.
+	ReactiveOnly bool
+	// InitialBackoff and MaxBackoff bound retry delays when ReactiveOnly is false.
 	InitialBackoff time.Duration
 	MaxBackoff     time.Duration
 }
@@ -133,24 +146,29 @@ type outboxItem struct {
 type DurableAnchorOutbox struct {
 	dir            string
 	settler        AnchorSettler
+	softCapacity   int
+	onBackpressure func(pending int, softCapacity int)
+	reactiveOnly   bool
 	initialBackoff time.Duration
 	maxBackoff     time.Duration
 
-	mu            sync.Mutex
-	walFile       *os.File
-	cursorFile    *os.File
-	cursorDirty   int
-	nextSeq       uint64
-	settledSeq    uint64
-	queue         []outboxItem
-	queuedIDs     map[[32]byte]struct{}
-	settledIDs    map[[32]byte]struct{}
-	closed        bool
+	mu          sync.Mutex
+	walFile     *os.File
+	cursorFile  *os.File
+	cursorDirty int
+	nextSeq     uint64
+	settledSeq  uint64
+	queue       []outboxItem
+	queuedIDs   map[[32]byte]struct{}
+	settledIDs  map[[32]byte]struct{}
+	closed      bool
 
-	enqueued     atomic.Uint64
-	settled      atomic.Uint64
-	deduplicated atomic.Uint64
-	retries      atomic.Uint64
+	enqueued         atomic.Uint64
+	settled          atomic.Uint64
+	deduplicated     atomic.Uint64
+	duplicateAcks    atomic.Uint64
+	retries          atomic.Uint64
+	backpressureHits atomic.Uint64
 
 	notify  chan struct{}
 	drained chan struct{} // closed and replaced whenever pending hits 0
@@ -166,6 +184,10 @@ func NewDurableAnchorOutbox(cfg DurableOutboxConfig) (*DurableAnchorOutbox, erro
 	settler := cfg.Settler
 	if settler == nil && cfg.Observer != nil {
 		settler = observerSettler{obs: cfg.Observer}
+	}
+	softCap := cfg.SoftCapacity
+	if softCap <= 0 {
+		softCap = 256
 	}
 	initBO := cfg.InitialBackoff
 	if initBO <= 0 {
@@ -183,6 +205,9 @@ func NewDurableAnchorOutbox(cfg DurableOutboxConfig) (*DurableAnchorOutbox, erro
 	o := &DurableAnchorOutbox{
 		dir:            cfg.Dir,
 		settler:        settler,
+		softCapacity:   softCap,
+		onBackpressure: cfg.OnBackpressure,
+		reactiveOnly:   cfg.ReactiveOnly,
 		initialBackoff: initBO,
 		maxBackoff:     maxBO,
 		queuedIDs:      make(map[[32]byte]struct{}),
@@ -276,11 +301,92 @@ func (o *DurableAnchorOutbox) Enqueue(event AnchorEvent) error {
 	if wasEmpty {
 		o.drained = make(chan struct{})
 	}
+	pendingNow := len(o.queue)
+	saturated := pendingNow >= o.softCapacity
 	o.mu.Unlock()
 
 	o.enqueued.Add(1)
+	if saturated {
+		o.backpressureHits.Add(1)
+		if o.onBackpressure != nil {
+			o.onBackpressure(pendingNow, o.softCapacity)
+		}
+	}
 	o.signal()
 	return nil
+}
+
+// TriggerFlush wakes the reactive replay worker immediately (e.g. on L1
+// reconnect or external ACK) without waiting for any timer.
+func (o *DurableAnchorOutbox) TriggerFlush() {
+	o.signal()
+}
+
+// NotifyReconnected signals the outbox that L1 connectivity has recovered so
+// unacked receipts replay immediately in FIFO order.
+func (o *DurableAnchorOutbox) NotifyReconnected() {
+	o.signal()
+}
+
+// Ack durably acknowledges receiptID in the replay cursor and removes it from
+// pending. Duplicate ACKs are idempotent no-ops tracked via DuplicateAcks.
+func (o *DurableAnchorOutbox) Ack(receiptID [32]byte) error {
+	o.mu.Lock()
+	if _, already := o.settledIDs[receiptID]; already {
+		o.mu.Unlock()
+		o.duplicateAcks.Add(1)
+		return nil
+	}
+	seq := o.settledSeq
+	idx := -1
+	for i, ent := range o.queue {
+		if ent.receiptID == receiptID {
+			seq = ent.seq
+			idx = i
+			break
+		}
+	}
+	if o.cursorFile != nil {
+		if err := appendOutboxCursorRecord(o.cursorFile, seq, receiptID); err != nil {
+			o.mu.Unlock()
+			return err
+		}
+		if err := o.cursorFile.Sync(); err != nil {
+			o.mu.Unlock()
+			return err
+		}
+		o.cursorDirty = 0
+	}
+	if seq > o.settledSeq {
+		o.settledSeq = seq
+	}
+	o.settledIDs[receiptID] = struct{}{}
+	delete(o.queuedIDs, receiptID)
+	if idx >= 0 {
+		copy(o.queue[idx:], o.queue[idx+1:])
+		o.queue[len(o.queue)-1] = outboxItem{}
+		o.queue = o.queue[:len(o.queue)-1]
+	}
+	if len(o.queue) == 0 {
+		o.queue = nil
+		select {
+		case <-o.drained:
+		default:
+			close(o.drained)
+		}
+	}
+	o.mu.Unlock()
+
+	o.settled.Add(1)
+	o.signal()
+	return nil
+}
+
+// Saturated reports whether pending count has reached SoftCapacity.
+func (o *DurableAnchorOutbox) Saturated() bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return len(o.queue) >= o.softCapacity
 }
 
 func (o *DurableAnchorOutbox) signal() {
@@ -318,16 +424,32 @@ func (o *DurableAnchorOutbox) worker() {
 				return
 			}
 			o.retries.Add(1)
+			if o.reactiveOnly {
+				select {
+				case <-o.notify:
+					continue
+				case <-o.ctx.Done():
+					return
+				}
+			}
 			timer := time.NewTimer(backoff)
 			select {
+			case <-o.notify:
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				backoff = o.initialBackoff
 			case <-timer.C:
+				backoff *= 2
+				if backoff > o.maxBackoff {
+					backoff = o.maxBackoff
+				}
 			case <-o.ctx.Done():
 				timer.Stop()
 				return
-			}
-			backoff *= 2
-			if backoff > o.maxBackoff {
-				backoff = o.maxBackoff
 			}
 			continue
 		}
@@ -423,16 +545,20 @@ func (o *DurableAnchorOutbox) WaitDrained(ctx context.Context) error {
 func (o *DurableAnchorOutbox) Stats() OutboxStats {
 	o.mu.Lock()
 	pending := len(o.queue)
+	saturated := pending >= o.softCapacity
 	settledSeq := o.settledSeq
 	o.mu.Unlock()
 	return OutboxStats{
-		Enqueued:     o.enqueued.Load(),
-		Settled:      o.settled.Load(),
-		Deduplicated: o.deduplicated.Load(),
-		Retries:      o.retries.Load(),
-		Dropped:      0,
-		Pending:      pending,
-		SettledSeq:   settledSeq,
+		Enqueued:         o.enqueued.Load(),
+		Settled:          o.settled.Load(),
+		Deduplicated:     o.deduplicated.Load(),
+		DuplicateAcks:    o.duplicateAcks.Load(),
+		Retries:          o.retries.Load(),
+		BackpressureHits: o.backpressureHits.Load(),
+		Dropped:          0,
+		Pending:          pending,
+		Saturated:        saturated,
+		SettledSeq:       settledSeq,
 	}
 }
 

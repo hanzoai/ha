@@ -355,11 +355,13 @@ type AsyncAnchorDispatcher struct {
 
 // NewAsyncAnchorDispatcher launches a non-dropping background replay worker
 // forwarding finalized AnchorEvents to obs in order without stalling consensus
-// apply. For crash-durable disk persistence across process restarts, use
+// apply. bufSize sets the soft backpressure watermark (never drops on saturation).
+// For crash-durable disk persistence across process restarts, use
 // NewDurableAnchorOutbox with DurableOutboxConfig.Dir.
-func NewAsyncAnchorDispatcher(obs AnchorObserver, _ int) *AsyncAnchorDispatcher {
+func NewAsyncAnchorDispatcher(obs AnchorObserver, bufSize int) *AsyncAnchorDispatcher {
 	outbox, _ := NewDurableAnchorOutbox(DurableOutboxConfig{
-		Observer: obs,
+		Observer:     obs,
+		SoftCapacity: bufSize,
 	})
 	return &AsyncAnchorDispatcher{outbox: outbox}
 }
@@ -370,6 +372,36 @@ func (d *AsyncAnchorDispatcher) OnFinalized(event AnchorEvent) {
 	if d.outbox != nil {
 		d.outbox.OnFinalized(event)
 	}
+}
+
+// TriggerFlush wakes the reactive replay worker immediately (e.g. on L1 reconnect).
+func (d *AsyncAnchorDispatcher) TriggerFlush() {
+	if d.outbox != nil {
+		d.outbox.TriggerFlush()
+	}
+}
+
+// NotifyReconnected triggers immediate FIFO replay after L1 partition recovery.
+func (d *AsyncAnchorDispatcher) NotifyReconnected() {
+	if d.outbox != nil {
+		d.outbox.NotifyReconnected()
+	}
+}
+
+// Ack durably marks receiptID acknowledged (idempotent on duplicate ACKs).
+func (d *AsyncAnchorDispatcher) Ack(receiptID [32]byte) error {
+	if d.outbox == nil {
+		return nil
+	}
+	return d.outbox.Ack(receiptID)
+}
+
+// Saturated reports whether the outbox has reached its soft backpressure watermark.
+func (d *AsyncAnchorDispatcher) Saturated() bool {
+	if d.outbox == nil {
+		return false
+	}
+	return d.outbox.Saturated()
 }
 
 // Stats returns delivery and deduplication metrics for the dispatcher.
