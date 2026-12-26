@@ -32,7 +32,6 @@ import (
 	"log/slog"
 	"math/big"
 	"net"
-	"sync"
 	"time"
 
 	"lux.network/crypto/bls"
@@ -347,69 +346,48 @@ func (f AnchorObserverFunc) OnFinalized(event AnchorEvent) {
 	}
 }
 
-// AsyncAnchorDispatcher wraps an AnchorObserver with a bounded ring channel so
-// slow chain RPCs never block Quasar consensus apply hot paths.
+// AsyncAnchorDispatcher wraps an AnchorObserver with a non-dropping,
+// idempotent replay outbox so slow chain RPCs never block Quasar consensus
+// apply hot paths and economic/PoAI receipts are NEVER dropped on saturation.
 type AsyncAnchorDispatcher struct {
-	ch     chan AnchorEvent
-	obs    AnchorObserver
-	stopCh chan struct{}
-	wg     sync.WaitGroup
-	once   sync.Once
+	outbox *DurableAnchorOutbox
 }
 
-// NewAsyncAnchorDispatcher launches a background worker forwarding finalized
-// AnchorEvents to obs without stalling consensus apply.
-func NewAsyncAnchorDispatcher(obs AnchorObserver, bufSize int) *AsyncAnchorDispatcher {
-	if bufSize <= 0 {
-		bufSize = 256
-	}
-	d := &AsyncAnchorDispatcher{
-		ch:     make(chan AnchorEvent, bufSize),
-		obs:    obs,
-		stopCh: make(chan struct{}),
-	}
-	d.wg.Add(1)
-	go func() {
-		defer d.wg.Done()
-		for {
-			select {
-			case ev := <-d.ch:
-				if d.obs != nil {
-					d.obs.OnFinalized(ev)
-				}
-			case <-d.stopCh:
-				// Drain buffered events before exit.
-				for {
-					select {
-					case ev := <-d.ch:
-						if d.obs != nil {
-							d.obs.OnFinalized(ev)
-						}
-					default:
-						return
-					}
-				}
-			}
-		}
-	}()
-	return d
-}
-
-// OnFinalized enqueues event non-blockingly (dropping only if the downstream
-// anchor consumer is completely stalled and the queue is saturated).
-func (d *AsyncAnchorDispatcher) OnFinalized(event AnchorEvent) {
-	select {
-	case d.ch <- event:
-	default:
-	}
-}
-
-// Close flushes pending events and stops the dispatcher goroutine.
-func (d *AsyncAnchorDispatcher) Close() {
-	d.once.Do(func() {
-		close(d.stopCh)
+// NewAsyncAnchorDispatcher launches a non-dropping background replay worker
+// forwarding finalized AnchorEvents to obs in order without stalling consensus
+// apply. For crash-durable disk persistence across process restarts, use
+// NewDurableAnchorOutbox with DurableOutboxConfig.Dir.
+func NewAsyncAnchorDispatcher(obs AnchorObserver, _ int) *AsyncAnchorDispatcher {
+	outbox, _ := NewDurableAnchorOutbox(DurableOutboxConfig{
+		Observer: obs,
 	})
-	d.wg.Wait()
+	return &AsyncAnchorDispatcher{outbox: outbox}
+}
+
+// OnFinalized enqueues event non-blockingly onto the zero-drop, idempotent
+// replay outbox (never drops on saturation).
+func (d *AsyncAnchorDispatcher) OnFinalized(event AnchorEvent) {
+	if d.outbox != nil {
+		d.outbox.OnFinalized(event)
+	}
+}
+
+// Stats returns delivery and deduplication metrics for the dispatcher.
+func (d *AsyncAnchorDispatcher) Stats() OutboxStats {
+	if d.outbox == nil {
+		return OutboxStats{}
+	}
+	return d.outbox.Stats()
+}
+
+// Close drains pending buffered events (up to 5s) and stops the dispatcher worker.
+func (d *AsyncAnchorDispatcher) Close() {
+	if d.outbox == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = d.outbox.CloseAndDrain(ctx)
 }
 
 // Config configures one unified Quasar instance.
