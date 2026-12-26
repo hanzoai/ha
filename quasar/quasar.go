@@ -292,7 +292,7 @@ func New(cfg Config) (*Quasar, error) {
 		if err != nil {
 			return nil, fmt.Errorf("quasar: parse BLS pubkey for %s: %w", vi.NodeID, err)
 		}
-		mpk, err := mldsa.PublicKeyFromBytes(vi.MLDSAPubKey, mldsa.MLDSA65)
+		mpk, err := parseValidatorMLDSAPubKey(vi.MLDSAPubKey)
 		if err != nil {
 			return nil, fmt.Errorf("quasar: parse ML-DSA-65 pubkey for %s: %w", vi.NodeID, err)
 		}
@@ -817,7 +817,7 @@ func (e *Quasar) proposeAsLeader(ctx context.Context, payloads [][]byte) ([]Resu
 					voteCh <- voteOut{nodeID: pid}
 					return
 				}
-				if !pv.mldsaPub.VerifySignatureCtx(digest, vr.SigMLDSA, []byte(quasarFIPSContext)) {
+				if !verifyMLDSA65(pv.mldsaPub, digest, vr.SigMLDSA) {
 					voteCh <- voteOut{nodeID: pid}
 					return
 				}
@@ -1153,12 +1153,11 @@ func (e *Quasar) VerifyCert(entry CommittedEntry) error {
 		blsErrCh <- nil
 	}()
 
-	fipsCtx := []byte(quasarFIPSContext)
 	var mlErr error
 	for _, nid := range signerIDs {
 		pv := e.validators[nid]
 		sig := entry.Cert.MLDSASigs[nid]
-		if !pv.mldsaPub.VerifySignatureCtx(wantDigest, sig, fipsCtx) {
+		if !verifyMLDSA65(pv.mldsaPub, wantDigest, sig) {
 			mlErr = fmt.Errorf("%w: invalid ML-DSA-65 signature from %q", ErrCertInvalid, nid)
 			break
 		}
@@ -1247,6 +1246,27 @@ func (e *Quasar) viewChangeDigest(epoch uint64, candidateID string) []byte {
 	return sum[:]
 }
 
+func parseValidatorMLDSAPubKey(raw []byte) (*mldsa.PublicKey, error) {
+	if len(raw) == 0 {
+		return nil, errors.New("quasar: empty ML-DSA-65 public key")
+	}
+	return mldsa.PublicKeyFromBytes(raw, mldsa.MLDSA65)
+}
+
+func signMLDSA65(priv *mldsa.PrivateKey, digest []byte) ([]byte, error) {
+	if priv == nil {
+		return nil, errors.New("quasar: nil ML-DSA-65 private key")
+	}
+	return priv.SignCtx(rand.Reader, digest, []byte(quasarFIPSContext))
+}
+
+func verifyMLDSA65(pub *mldsa.PublicKey, digest, sig []byte) bool {
+	if pub == nil || len(digest) == 0 || len(sig) == 0 {
+		return false
+	}
+	return pub.VerifySignatureCtx(digest, sig, []byte(quasarFIPSContext))
+}
+
 func (e *Quasar) signDigest(digest []byte) (*bls.Signature, []byte, error) {
 	type mlRes struct {
 		sig []byte
@@ -1254,7 +1274,7 @@ func (e *Quasar) signDigest(digest []byte) (*bls.Signature, []byte, error) {
 	}
 	mlCh := make(chan mlRes, 1)
 	go func() {
-		msig, err := e.keys.MLDSAPriv.SignCtx(rand.Reader, digest, []byte(quasarFIPSContext))
+		msig, err := signMLDSA65(e.keys.MLDSAPriv, digest)
 		mlCh <- mlRes{sig: msig, err: err}
 	}()
 	bsig, berr := e.keys.BLSSec.Sign(digest)
@@ -1987,7 +2007,7 @@ func (e *Quasar) tryElect(ctx context.Context) error {
 			if err != nil || !bls.Verify(pv.blsPub, bsig, digest) {
 				return
 			}
-			if !pv.mldsaPub.VerifySignatureCtx(digest, vr.SigMLDSA, []byte(quasarFIPSContext)) {
+			if !verifyMLDSA65(pv.mldsaPub, digest, vr.SigMLDSA) {
 				return
 			}
 			grants++

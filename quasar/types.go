@@ -27,12 +27,14 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
 	"math/big"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"lux.network/crypto/bls"
@@ -332,6 +334,14 @@ type AnchorEvent struct {
 	Cert          QuasarCert      `json:"cert"`
 }
 
+// IdempotencyKey returns the deterministic SHA-256 idempotency key for this
+// anchor event: hex(sha256(target_chain_id|domain|epoch|height|state_hash)).
+func (e AnchorEvent) IdempotencyKey() string {
+	raw := fmt.Sprintf("%d|%s|%d|%d|%x", e.TargetChainID, string(e.Domain), e.Epoch, e.Height, e.StateHash)
+	sum := sha256.Sum256([]byte(raw))
+	return hex.EncodeToString(sum[:])
+}
+
 // AnchorObserver observes finalized Quasar commits for chain-native anchoring
 // (e.g. anchoring (epoch, height, StateHash, QuasarCert) onto hanzo.network 36963).
 type AnchorObserver interface {
@@ -347,67 +357,99 @@ func (f AnchorObserverFunc) OnFinalized(event AnchorEvent) {
 	}
 }
 
-// AsyncAnchorDispatcher wraps an AnchorObserver with a bounded ring channel so
-// slow chain RPCs never block Quasar consensus apply hot paths.
+// AsyncAnchorDispatcher wraps an AnchorObserver with a growable FIFO overflow
+// queue so slow chain RPCs never block Quasar consensus apply hot paths and
+// finalized anchor events are never silently dropped under burst saturation.
 type AsyncAnchorDispatcher struct {
-	ch     chan AnchorEvent
-	obs    AnchorObserver
-	stopCh chan struct{}
-	wg     sync.WaitGroup
-	once   sync.Once
+	mu        sync.Mutex
+	cond      *sync.Cond
+	queue     []AnchorEvent
+	head      int
+	closed    bool
+	obs       AnchorObserver
+	delivered atomic.Uint64
+	wg        sync.WaitGroup
+	once      sync.Once
 }
 
 // NewAsyncAnchorDispatcher launches a background worker forwarding finalized
-// AnchorEvents to obs without stalling consensus apply.
+// AnchorEvents to obs in FIFO order without stalling consensus apply or
+// silently dropping events when bursts exceed bufSize.
 func NewAsyncAnchorDispatcher(obs AnchorObserver, bufSize int) *AsyncAnchorDispatcher {
 	if bufSize <= 0 {
 		bufSize = 256
 	}
 	d := &AsyncAnchorDispatcher{
-		ch:     make(chan AnchorEvent, bufSize),
-		obs:    obs,
-		stopCh: make(chan struct{}),
+		queue: make([]AnchorEvent, 0, bufSize),
+		obs:   obs,
 	}
+	d.cond = sync.NewCond(&d.mu)
 	d.wg.Add(1)
 	go func() {
 		defer d.wg.Done()
 		for {
-			select {
-			case ev := <-d.ch:
-				if d.obs != nil {
-					d.obs.OnFinalized(ev)
-				}
-			case <-d.stopCh:
-				// Drain buffered events before exit.
-				for {
-					select {
-					case ev := <-d.ch:
-						if d.obs != nil {
-							d.obs.OnFinalized(ev)
-						}
-					default:
-						return
-					}
-				}
+			d.mu.Lock()
+			for d.head >= len(d.queue) && !d.closed {
+				d.cond.Wait()
 			}
+			if d.head >= len(d.queue) && d.closed {
+				d.mu.Unlock()
+				return
+			}
+			ev := d.queue[d.head]
+			d.queue[d.head] = AnchorEvent{}
+			d.head++
+			if d.head == len(d.queue) {
+				d.queue = d.queue[:0]
+				d.head = 0
+			} else if d.head >= 1024 && d.head*2 >= len(d.queue) {
+				n := copy(d.queue, d.queue[d.head:])
+				clear(d.queue[n:])
+				d.queue = d.queue[:n]
+				d.head = 0
+			}
+			d.mu.Unlock()
+
+			if d.obs != nil {
+				d.obs.OnFinalized(ev)
+			}
+			d.delivered.Add(1)
 		}
 	}()
 	return d
 }
 
-// OnFinalized enqueues event non-blockingly (dropping only if the downstream
-// anchor consumer is completely stalled and the queue is saturated).
+// OnFinalized appends event non-blockingly to the growable FIFO backlog
+// (never dropping events due to channel saturation).
 func (d *AsyncAnchorDispatcher) OnFinalized(event AnchorEvent) {
-	select {
-	case d.ch <- event:
-	default:
+	d.mu.Lock()
+	if !d.closed {
+		d.queue = append(d.queue, event)
+		d.cond.Signal()
 	}
+	d.mu.Unlock()
 }
 
-// Close flushes pending events and stops the dispatcher goroutine.
+// Pending returns the number of queued AnchorEvents awaiting delivery.
+func (d *AsyncAnchorDispatcher) Pending() int {
+	d.mu.Lock()
+	n := len(d.queue) - d.head
+	d.mu.Unlock()
+	return n
+}
+
+// Delivered returns the total number of AnchorEvents delivered to the observer.
+func (d *AsyncAnchorDispatcher) Delivered() uint64 {
+	return d.delivered.Load()
+}
+
+// Close flushes all queued pending events in FIFO order and stops the worker.
 func (d *AsyncAnchorDispatcher) Close() {
 	d.once.Do(func() {
-		close(d.stopCh)
+		d.mu.Lock()
+		d.closed = true
+		d.cond.Broadcast()
+		d.mu.Unlock()
 	})
 	d.wg.Wait()
 }
