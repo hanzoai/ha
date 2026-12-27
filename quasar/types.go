@@ -56,6 +56,10 @@ var (
 	ErrNotLeader = errors.New("quasar: node is not active quasar proposer")
 	// ErrClosed is returned when operations target a stopped Quasar.
 	ErrClosed = errors.New("quasar: engine closed")
+	// ErrAnchorCompactionBarrier is returned fail-closed when WAL rotation or
+	// snapshot compaction would advance past the lowest durably acknowledged
+	// anchor height.
+	ErrAnchorCompactionBarrier = errors.New("quasar: cannot compact WAL past unacknowledged anchor height")
 )
 
 // ValidatorIdentity holds a validator's public BLS-12-381 and FIPS 204 ML-DSA-65 keys.
@@ -346,6 +350,15 @@ func (f AnchorObserverFunc) OnFinalized(event AnchorEvent) {
 	}
 }
 
+// AnchorAckTracker is an optional interface implemented by durable
+// AnchorObservers (including DurableAnchorOutbox and AsyncAnchorDispatcher)
+// to report their lowest durably acknowledged contiguous anchor height.
+// Quasar enforces this watermark as a hard WAL compaction/rotation barrier so
+// WAL segments containing unacknowledged anchors are never compacted or removed.
+type AnchorAckTracker interface {
+	AcknowledgedAnchorHeight() uint64
+}
+
 // AsyncAnchorDispatcher wraps an AnchorObserver with a non-dropping,
 // idempotent replay outbox so slow chain RPCs never block Quasar consensus
 // apply hot paths and economic/PoAI receipts are NEVER dropped on saturation.
@@ -357,7 +370,7 @@ type AsyncAnchorDispatcher struct {
 // forwarding finalized AnchorEvents to obs in order without stalling consensus
 // apply. bufSize sets the soft backpressure watermark (never drops on saturation).
 // For crash-durable disk persistence across process restarts, use
-// NewDurableAnchorOutbox with DurableOutboxConfig.Dir.
+// NewDurableAsyncAnchorDispatcher or NewDurableAnchorOutbox with DurableOutboxConfig.Dir.
 func NewAsyncAnchorDispatcher(obs AnchorObserver, bufSize int) *AsyncAnchorDispatcher {
 	outbox, _ := NewDurableAnchorOutbox(DurableOutboxConfig{
 		Observer:     obs,
@@ -365,6 +378,32 @@ func NewAsyncAnchorDispatcher(obs AnchorObserver, bufSize int) *AsyncAnchorDispa
 	})
 	return &AsyncAnchorDispatcher{outbox: outbox}
 }
+
+// NewDurableAsyncAnchorDispatcher launches a disk-backed, non-dropping,
+// idempotent background replay worker persisting finalized AnchorEvents to dir
+// before delivery.
+func NewDurableAsyncAnchorDispatcher(dir string, obs AnchorObserver, bufSize int) (*AsyncAnchorDispatcher, error) {
+	outbox, err := NewDurableAnchorOutbox(DurableOutboxConfig{
+		Dir:          dir,
+		Observer:     obs,
+		SoftCapacity: bufSize,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &AsyncAnchorDispatcher{outbox: outbox}, nil
+}
+
+// AcknowledgedAnchorHeight reports the lowest durably acknowledged contiguous
+// anchor height tracked by the underlying outbox.
+func (d *AsyncAnchorDispatcher) AcknowledgedAnchorHeight() uint64 {
+	if d.outbox == nil {
+		return 0
+	}
+	return d.outbox.AcknowledgedAnchorHeight()
+}
+
+var _ AnchorAckTracker = (*AsyncAnchorDispatcher)(nil)
 
 // OnFinalized enqueues event non-blockingly onto the zero-drop, idempotent
 // replay outbox (never drops on saturation).

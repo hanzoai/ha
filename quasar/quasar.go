@@ -192,12 +192,14 @@ type Quasar struct {
 	aggPKMu    sync.RWMutex
 	aggPKCache map[string]*bls.PublicKey
 
-	sm      StateMachine
-	batchSM BatchStateMachine
-	readSM  ReadableStateMachine
-	wal     *walStore
-	zapNode *zap.Node
-	anchor  AnchorObserver
+	sm                  StateMachine
+	batchSM             BatchStateMachine
+	readSM              ReadableStateMachine
+	wal                 *walStore
+	zapNode             *zap.Node
+	anchor              AnchorObserver
+	pendingAnchorReplay []CommittedEntry
+	anchorReplayOnce    sync.Once
 
 	watchMu   sync.RWMutex
 	watchSubs map[string]struct{}
@@ -318,11 +320,12 @@ func New(cfg Config) (*Quasar, error) {
 	}
 
 	var (
-		height        uint64
-		epoch         uint64
-		lastHash      [32]byte
-		logBaseHeight uint64
-		replayed      []CommittedEntry
+		height              uint64
+		epoch               uint64
+		lastHash            [32]byte
+		logBaseHeight       uint64
+		replayed            []CommittedEntry
+		pendingAnchorReplay []CommittedEntry
 	)
 	batchSM, _ := cfg.StateMachine.(BatchStateMachine)
 	readSM, _ := cfg.StateMachine.(ReadableStateMachine)
@@ -342,17 +345,28 @@ func New(cfg Config) (*Quasar, error) {
 			lastHash = snap.LastHash
 			logBaseHeight = snap.LastHeight
 		}
+		tracker, hasAnchorBarrier := cfg.AnchorObserver.(AnchorAckTracker)
+		var ackedAnchorH, lastAnchorReplayH uint64
+		if hasAnchorBarrier {
+			ackedAnchorH = tracker.AcknowledgedAnchorHeight()
+		}
 		for _, ent := range entries {
-			if ent.Height <= height {
-				continue
+			if ent.Height > height {
+				_, postHash := applyEntryToSM(cfg.StateMachine, batchSM, ent)
+				if ent.StateHash == ([32]byte{}) {
+					ent.StateHash = postHash
+				}
+				height = ent.Height
+				if ent.Epoch > epoch {
+					epoch = ent.Epoch
+				}
+				lastHash = ent.Cert.ValueHash
+				replayed = append(replayed, ent)
 			}
-			applyEntryToSM(cfg.StateMachine, batchSM, ent)
-			height = ent.Height
-			if ent.Epoch > epoch {
-				epoch = ent.Epoch
+			if hasAnchorBarrier && ent.Height > ackedAnchorH && ent.Height > lastAnchorReplayH {
+				pendingAnchorReplay = append(pendingAnchorReplay, ent)
+				lastAnchorReplayH = ent.Height
 			}
-			lastHash = ent.Cert.ValueHash
-			replayed = append(replayed, ent)
 		}
 		if len(replayed) > maxRetainedLogEntries {
 			drop := len(replayed) - maxRetainedLogEntries
@@ -386,10 +400,11 @@ func New(cfg Config) (*Quasar, error) {
 		aggPKCache:    make(map[string]*bls.PublicKey, 8),
 		sm:            cfg.StateMachine,
 		batchSM:       batchSM,
-		readSM:        readSM,
-		wal:           wal,
-		anchor:        cfg.AnchorObserver,
-		watchSubs:     make(map[string]struct{}),
+		readSM:              readSM,
+		wal:                 wal,
+		anchor:              cfg.AnchorObserver,
+		pendingAnchorReplay: pendingAnchorReplay,
+		watchSubs:           make(map[string]struct{}),
 		batchNotify:   make(chan struct{}, 1),
 		epoch:         epoch,
 		height:        height,
@@ -449,7 +464,40 @@ func (e *Quasar) Start() error {
 		e.wg.Add(1)
 		go e.batchLoop()
 	}
+	if e.anchor != nil && len(e.pendingAnchorReplay) > 0 {
+		e.anchorReplayOnce.Do(func() {
+			for _, ent := range e.pendingAnchorReplay {
+				e.anchor.OnFinalized(AnchorEvent{
+					TargetChainID: e.anchorChainID,
+					Domain:        e.domain,
+					Epoch:         ent.Epoch,
+					Height:        ent.Height,
+					StateHash:     ent.StateHash,
+					Cert:          ent.Cert,
+				})
+			}
+			e.pendingAnchorReplay = nil
+		})
+	}
 	return nil
+}
+
+func (e *Quasar) anchorBarrierHeight() (uint64, bool) {
+	if e.anchor == nil {
+		return 0, false
+	}
+	tracker, ok := e.anchor.(AnchorAckTracker)
+	if !ok {
+		return 0, false
+	}
+	return tracker.AcknowledgedAnchorHeight(), true
+}
+
+// AcknowledgedAnchorHeight reports the lowest durably acknowledged contiguous
+// anchor height used as the WAL compaction barrier when the configured
+// AnchorObserver implements AnchorAckTracker.
+func (e *Quasar) AcknowledgedAnchorHeight() (uint64, bool) {
+	return e.anchorBarrierHeight()
 }
 
 // Stop gracefully shuts down the engine, ZAP transport, background workers, and WAL.
@@ -1030,13 +1078,28 @@ func (e *Quasar) applyCommitted(entry CommittedEntry, isLeader bool) ([]Result, 
 	curHeight := e.height
 	curEpoch := e.epoch
 	curLastHash := e.lastHash
-	if shouldCompact {
-		e.walSinceCompact = 0
-	}
 	e.notifyHeightLocked()
 	e.mu.Unlock()
 
+	if e.anchor != nil {
+		e.anchor.OnFinalized(AnchorEvent{
+			TargetChainID: e.anchorChainID,
+			Domain:        e.domain,
+			Epoch:         entry.Epoch,
+			Height:        entry.Height,
+			StateHash:     postHash,
+			Cert:          entry.Cert,
+		})
+	}
+
+	barrier, hasBarrier := e.anchorBarrierHeight()
+	if shouldCompact && hasBarrier && curHeight > barrier {
+		shouldCompact = false
+	}
 	if shouldCompact && e.compactInFlight.CompareAndSwap(false, true) {
+		e.mu.Lock()
+		e.walSinceCompact = 0
+		e.mu.Unlock()
 		snapBytes, snapHash := e.sm.Snapshot()
 		meta := SnapshotMeta{
 			LastHeight: curHeight,
@@ -1050,26 +1113,16 @@ func (e *Quasar) applyCommitted(entry CommittedEntry, isLeader bool) ([]Result, 
 			e.compactInFlight.Store(false)
 		} else {
 			e.wg.Add(1)
-			go func(s SnapshotMeta, seq uint64) {
+			go func(s SnapshotMeta, seq uint64, hb bool, bh uint64) {
 				defer e.wg.Done()
 				defer e.compactInFlight.Store(false)
-				_ = e.wal.saveSnapshot(s, seq)
-			}(meta, sealedSeq)
+				_ = e.wal.saveSnapshotWithBarrier(s, seq, hb, bh)
+			}(meta, sealedSeq, hasBarrier, barrier)
 		}
 	}
 
 	if e.onApply != nil {
 		e.onApply(entry)
-	}
-	if e.anchor != nil {
-		e.anchor.OnFinalized(AnchorEvent{
-			TargetChainID: e.anchorChainID,
-			Domain:        e.domain,
-			Epoch:         entry.Epoch,
-			Height:        entry.Height,
-			StateHash:     postHash,
-			Cert:          entry.Cert,
-		})
 	}
 	e.broadcastWatchEvent(entry, postHash)
 	if stateMismatch && lid != "" && lid != e.cfg.NodeID {
@@ -1079,6 +1132,9 @@ func (e *Quasar) applyCommitted(entry CommittedEntry, isLeader bool) ([]Result, 
 }
 
 // ForceCompact synchronously captures a lossless snapshot and rotates the WAL.
+// When an AnchorAckTracker is configured, ForceCompact fails closed with
+// ErrAnchorCompactionBarrier if current height exceeds the lowest durably
+// acknowledged anchor height so unacknowledged WAL segments are never pruned.
 func (e *Quasar) ForceCompact() error {
 	if e.wal == nil {
 		return nil
@@ -1089,19 +1145,31 @@ func (e *Quasar) ForceCompact() error {
 	curEp := e.epoch
 	curHash := e.lastHash
 	e.mu.RUnlock()
+
+	barrier, hasBarrier := e.anchorBarrierHeight()
+	if hasBarrier && curH > barrier {
+		e.applyMu.Unlock()
+		return fmt.Errorf("%w: height=%d acked_anchor_height=%d", ErrAnchorCompactionBarrier, curH, barrier)
+	}
+
 	snapBytes, snapHash := e.sm.Snapshot()
 	sealedSeq, err := e.wal.rotate()
+	if err == nil {
+		e.mu.Lock()
+		e.walSinceCompact = 0
+		e.mu.Unlock()
+	}
 	e.applyMu.Unlock()
 	if err != nil {
 		return err
 	}
-	return e.wal.saveSnapshot(SnapshotMeta{
+	return e.wal.saveSnapshotWithBarrier(SnapshotMeta{
 		LastHeight: curH,
 		LastEpoch:  curEp,
 		LastHash:   curHash,
 		StateHash:  snapHash,
 		Data:       snapBytes,
-	}, sealedSeq)
+	}, sealedSeq, hasBarrier, barrier)
 }
 
 // VerifyCert cryptographically verifies both the aggregated BLS-12-381 signature
@@ -2104,8 +2172,10 @@ func (e *Quasar) syncFromPeerInternal(ctx context.Context, peerID string, forceS
 				e.applyMu.Unlock()
 				return rerr
 			}
+			barrier, hasBarrier := e.anchorBarrierHeight()
+			canCompactWAL := !hasBarrier || resp.SnapHeight <= barrier
 			var sealedSeq uint64
-			if e.wal != nil {
+			if e.wal != nil && canCompactWAL {
 				sealedSeq, _ = e.wal.rotate()
 			}
 			e.mu.Lock()
@@ -2117,19 +2187,21 @@ func (e *Quasar) syncFromPeerInternal(ctx context.Context, peerID string, forceS
 			e.lastStateHash = restoredSH
 			e.logBaseHeight = resp.SnapHeight
 			e.logEntries = nil
-			e.walSinceCompact = 0
+			if canCompactWAL {
+				e.walSinceCompact = 0
+			}
 			e.notifyHeightLocked()
 			e.mu.Unlock()
 			e.applyMu.Unlock()
 
-			if e.wal != nil {
-				_ = e.wal.saveSnapshot(SnapshotMeta{
+			if e.wal != nil && canCompactWAL {
+				_ = e.wal.saveSnapshotWithBarrier(SnapshotMeta{
 					LastHeight: resp.SnapHeight,
 					LastEpoch:  resp.SnapEpoch,
 					LastHash:   resp.SnapLastHash,
 					StateHash:  restoredSH,
 					Data:       buf,
-				}, sealedSeq)
+				}, sealedSeq, hasBarrier, barrier)
 			}
 			forceSnapshot = false
 			continue

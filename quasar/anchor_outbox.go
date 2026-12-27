@@ -99,6 +99,7 @@ type OutboxStats struct {
 	Pending          int
 	Saturated        bool
 	SettledSeq       uint64
+	AckedHeight      uint64
 }
 
 // DurableOutboxConfig configures a DurableAnchorOutbox.
@@ -152,16 +153,19 @@ type DurableAnchorOutbox struct {
 	initialBackoff time.Duration
 	maxBackoff     time.Duration
 
-	mu          sync.Mutex
-	walFile     *os.File
-	cursorFile  *os.File
-	cursorDirty int
-	nextSeq     uint64
-	settledSeq  uint64
-	queue       []outboxItem
-	queuedIDs   map[[32]byte]struct{}
-	settledIDs  map[[32]byte]struct{}
-	closed      bool
+	mu                 sync.Mutex
+	walFile            *os.File
+	cursorFile         *os.File
+	cursorDirty        int
+	nextSeq            uint64
+	settledSeq         uint64
+	maxDurableHeight   uint64
+	unflushedMinHeight uint64
+	unflushedMaxHeight uint64
+	queue              []outboxItem
+	queuedIDs          map[[32]byte]struct{}
+	settledIDs         map[[32]byte]struct{}
+	closed             bool
 
 	enqueued         atomic.Uint64
 	settled          atomic.Uint64
@@ -245,9 +249,10 @@ func NewDurableAnchorOutbox(cfg DurableOutboxConfig) (*DurableAnchorOutbox, erro
 		o.cursorFile = cf
 	}
 
+	hasPending := len(o.queue) > 0
 	o.wg.Add(1)
 	go o.worker()
-	if len(o.queue) > 0 {
+	if hasPending {
 		o.signal()
 	}
 	return o, nil
@@ -338,10 +343,12 @@ func (o *DurableAnchorOutbox) Ack(receiptID [32]byte) error {
 		return nil
 	}
 	seq := o.settledSeq
+	var itemHeight uint64
 	idx := -1
 	for i, ent := range o.queue {
 		if ent.receiptID == receiptID {
 			seq = ent.seq
+			itemHeight = ent.event.Height
 			idx = i
 			break
 		}
@@ -355,7 +362,10 @@ func (o *DurableAnchorOutbox) Ack(receiptID [32]byte) error {
 			o.mu.Unlock()
 			return err
 		}
-		o.cursorDirty = 0
+		o.promoteFlushedLocked()
+	}
+	if itemHeight > o.maxDurableHeight {
+		o.maxDurableHeight = itemHeight
 	}
 	if seq > o.settledSeq {
 		o.settledSeq = seq
@@ -387,6 +397,40 @@ func (o *DurableAnchorOutbox) Saturated() bool {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	return len(o.queue) >= o.softCapacity
+}
+
+// AcknowledgedAnchorHeight returns the lowest durably acknowledged contiguous
+// anchor height. No unacknowledged or unflushed anchor exists at or below this
+// height, so consensus WAL compaction MUST NOT advance past it.
+func (o *DurableAnchorOutbox) AcknowledgedAnchorHeight() uint64 {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.ackedHeightLocked()
+}
+
+func (o *DurableAnchorOutbox) ackedHeightLocked() uint64 {
+	watermark := o.maxDurableHeight
+	if o.unflushedMinHeight > 0 && o.unflushedMinHeight-1 < watermark {
+		watermark = o.unflushedMinHeight - 1
+	}
+	for _, item := range o.queue {
+		if item.event.Height == 0 {
+			return 0
+		}
+		if item.event.Height-1 < watermark {
+			watermark = item.event.Height - 1
+		}
+	}
+	return watermark
+}
+
+func (o *DurableAnchorOutbox) promoteFlushedLocked() {
+	if o.unflushedMaxHeight > o.maxDurableHeight {
+		o.maxDurableHeight = o.unflushedMaxHeight
+	}
+	o.unflushedMinHeight = 0
+	o.unflushedMaxHeight = 0
+	o.cursorDirty = 0
 }
 
 func (o *DurableAnchorOutbox) signal() {
@@ -479,8 +523,9 @@ func (o *DurableAnchorOutbox) flushCursor() {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	if o.cursorFile != nil && o.cursorDirty > 0 {
-		_ = o.cursorFile.Sync()
-		o.cursorDirty = 0
+		if err := o.cursorFile.Sync(); err == nil {
+			o.promoteFlushedLocked()
+		}
 	}
 }
 
@@ -492,13 +537,23 @@ func (o *DurableAnchorOutbox) markSettled(item outboxItem) error {
 		if err := appendOutboxCursorRecord(o.cursorFile, item.seq, item.receiptID); err != nil {
 			return err
 		}
+		if item.event.Height > 0 {
+			if o.unflushedMinHeight == 0 || item.event.Height < o.unflushedMinHeight {
+				o.unflushedMinHeight = item.event.Height
+			}
+			if item.event.Height > o.unflushedMaxHeight {
+				o.unflushedMaxHeight = item.event.Height
+			}
+		}
 		o.cursorDirty++
 		if o.cursorDirty >= outboxCursorSyncBatch || len(o.queue) <= 1 {
 			if err := o.cursorFile.Sync(); err != nil {
 				return err
 			}
-			o.cursorDirty = 0
+			o.promoteFlushedLocked()
 		}
+	} else if item.event.Height > o.maxDurableHeight {
+		o.maxDurableHeight = item.event.Height
 	}
 
 	if item.seq > o.settledSeq {
@@ -547,6 +602,7 @@ func (o *DurableAnchorOutbox) Stats() OutboxStats {
 	pending := len(o.queue)
 	saturated := pending >= o.softCapacity
 	settledSeq := o.settledSeq
+	ackedHeight := o.ackedHeightLocked()
 	o.mu.Unlock()
 	return OutboxStats{
 		Enqueued:         o.enqueued.Load(),
@@ -559,6 +615,7 @@ func (o *DurableAnchorOutbox) Stats() OutboxStats {
 		Pending:          pending,
 		Saturated:        saturated,
 		SettledSeq:       settledSeq,
+		AckedHeight:      ackedHeight,
 	}
 }
 
@@ -576,7 +633,9 @@ func (o *DurableAnchorOutbox) Close() error {
 
 		o.mu.Lock()
 		if o.cursorFile != nil {
-			_ = o.cursorFile.Sync()
+			if err := o.cursorFile.Sync(); err == nil {
+				o.promoteFlushedLocked()
+			}
 			if err := o.cursorFile.Close(); err != nil && closeErr == nil {
 				closeErr = err
 			}
@@ -787,10 +846,10 @@ func (o *DurableAnchorOutbox) recoverFromDisk() error {
 		if item.seq > o.nextSeq {
 			o.nextSeq = item.seq
 		}
-		if item.seq <= o.settledSeq {
-			continue
-		}
 		if _, done := o.settledIDs[item.receiptID]; done {
+			if item.event.Height > o.maxDurableHeight {
+				o.maxDurableHeight = item.event.Height
+			}
 			continue
 		}
 		if _, dup := o.queuedIDs[item.receiptID]; dup {
@@ -805,5 +864,8 @@ func (o *DurableAnchorOutbox) recoverFromDisk() error {
 	return nil
 }
 
-// Compile-time interface check.
-var _ AnchorObserver = (*DurableAnchorOutbox)(nil)
+// Compile-time interface checks.
+var (
+	_ AnchorObserver   = (*DurableAnchorOutbox)(nil)
+	_ AnchorAckTracker = (*DurableAnchorOutbox)(nil)
+)

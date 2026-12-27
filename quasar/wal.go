@@ -44,6 +44,7 @@ type walStore struct {
 	dir          string
 	file         *os.File
 	segSeq       uint64
+	segMaxHeight map[uint64]uint64
 	entries      uint64
 	dirty        bool
 	syncInterval time.Duration
@@ -67,6 +68,7 @@ func openWAL(dir string, syncInterval time.Duration) (*walStore, error) {
 	}
 	w := &walStore{
 		dir:          dir,
+		segMaxHeight: make(map[uint64]uint64),
 		syncInterval: syncInterval,
 		stopCh:       make(chan struct{}),
 		doneCh:       make(chan struct{}),
@@ -187,6 +189,9 @@ func (w *walStore) append(entry *CommittedEntry) error {
 	if _, err := w.file.Write(buf); err != nil {
 		return err
 	}
+	if entry.Height > w.segMaxHeight[w.segSeq] {
+		w.segMaxHeight[w.segSeq] = entry.Height
+	}
 	w.dirty = true
 	w.entries++
 	return nil
@@ -225,8 +230,20 @@ func (w *walStore) rotate() (uint64, error) {
 // saveSnapshot persists snap atomically (gzipped temp file + fsync + rename)
 // and deletes ONLY sealed WAL segments strictly <= sealedSeq < activeSeq.
 func (w *walStore) saveSnapshot(snap SnapshotMeta, sealedSeq uint64) error {
+	return w.saveSnapshotWithBarrier(snap, sealedSeq, false, 0)
+}
+
+// saveSnapshotWithBarrier persists snap atomically and deletes sealed WAL
+// segments strictly <= sealedSeq < activeSeq, enforcing an optional hard anchor
+// compaction barrier: when hasBarrier is true, snap.LastHeight MUST NOT exceed
+// maxCompactHeight and NO WAL segment containing an entry with Height >
+// maxCompactHeight is ever deleted.
+func (w *walStore) saveSnapshotWithBarrier(snap SnapshotMeta, sealedSeq uint64, hasBarrier bool, maxCompactHeight uint64) error {
 	if w == nil {
 		return nil
+	}
+	if hasBarrier && snap.LastHeight > maxCompactHeight {
+		return fmt.Errorf("%w: snapshot_height=%d acked_anchor_height=%d", ErrAnchorCompactionBarrier, snap.LastHeight, maxCompactHeight)
 	}
 	if sealedSeq == 0 {
 		var err error
@@ -279,13 +296,48 @@ func (w *walStore) saveSnapshot(snap SnapshotMeta, sealedSeq uint64) error {
 	w.mu.Lock()
 	segs := w.listSegmentsLocked()
 	activeSeq := w.segSeq
+	segHeights := make(map[uint64]uint64, len(w.segMaxHeight))
+	for k, v := range w.segMaxHeight {
+		segHeights[k] = v
+	}
 	w.mu.Unlock()
 	for _, seg := range segs {
 		if seg.seq <= sealedSeq && seg.seq < activeSeq {
-			_ = os.Remove(seg.path)
+			if hasBarrier {
+				segMaxH, known := segHeights[seg.seq]
+				if !known {
+					scanned, serr := walSegmentMaxHeight(seg.path)
+					if serr != nil {
+						continue // Fail-closed: retain unreadable segment under active barrier.
+					}
+					segMaxH = scanned
+				}
+				if segMaxH > maxCompactHeight {
+					continue // Barrier: never delete segment containing unacknowledged anchors.
+				}
+			}
+			if os.Remove(seg.path) == nil {
+				w.mu.Lock()
+				delete(w.segMaxHeight, seg.seq)
+				w.mu.Unlock()
+			}
 		}
 	}
 	return nil
+}
+
+func walSegmentMaxHeight(path string) (uint64, error) {
+	entries, err := readWALFile(path)
+	if err != nil {
+		return 0, err
+	}
+	var maxH uint64
+	for _, ent := range entries {
+		if ent.Height > maxH {
+			maxH = ent.Height
+		}
+	}
+	return maxH, nil
 }
 
 func (w *walStore) load() (*SnapshotMeta, []CommittedEntry, error) {
@@ -326,6 +378,13 @@ func (w *walStore) load() (*SnapshotMeta, []CommittedEntry, error) {
 		if rerr != nil {
 			return nil, nil, rerr
 		}
+		var maxH uint64
+		for _, ent := range segEntries {
+			if ent.Height > maxH {
+				maxH = ent.Height
+			}
+		}
+		w.segMaxHeight[seg.seq] = maxH
 		entries = append(entries, segEntries...)
 	}
 	w.entries = uint64(len(entries))
