@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/tls"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -21,6 +22,9 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"hanzo.ai/ha/kine"
+	"hanzo.ai/ha/quasar"
 )
 
 // zkWireClient is a lightweight synchronous binary ZooKeeper protocol client
@@ -376,9 +380,80 @@ func ExportSubtree(ctx context.Context, addr, rootPath string, workers int) ([]Z
 	return nodes, stats, nil
 }
 
+// ImportBatchesZAP streams nodes in chunked ImportBatch mutations directly over
+// native Pure-PQ binary ZAP (`ZAPOpClientApplyBatch = 0x39`) into a running
+// Quasar Keeper's ZAP listener (e.g. `zap+pq://host:9234`), committing every
+// chunk through 3-node BLS-12-381 + ML-DSA-65 Quasar consensus with zero HTTP.
+func ImportBatchesZAP(ctx context.Context, zapEndpoint string, tlsCfg *tls.Config, purePQ bool, nodes []ZNode, maxZxid int64, batchSize int) (int, error) {
+	if batchSize <= 0 {
+		batchSize = 2000
+	}
+	ep := strings.TrimSpace(zapEndpoint)
+	lower := strings.ToLower(ep)
+	switch {
+	case strings.HasPrefix(lower, "zap+pq://"):
+		purePQ = true
+		ep = strings.TrimRight(ep[len("zap+pq://"):], "/")
+	case strings.HasPrefix(lower, "zap://"):
+		if purePQ {
+			return 0, errors.New("quasarkeeper: plain zap:// is forbidden when purePQ=true; use zap+pq://")
+		}
+		ep = strings.TrimRight(ep[len("zap://"):], "/")
+	}
+	if ep == "" {
+		return 0, errors.New("quasarkeeper: empty ZAP target address")
+	}
+	if purePQ && tlsCfg == nil {
+		return 0, kine.ErrPQConfigRequired
+	}
+
+	cli, err := quasar.DialZAPClient(quasar.ZAPClientConfig{
+		TargetAddr: ep,
+		TLSConfig:  tlsCfg,
+		PurePQ:     purePQ,
+	})
+	if err != nil {
+		return 0, fmt.Errorf("quasarkeeper: dial Pure-PQ ZAP %s: %w", ep, err)
+	}
+	defer cli.Close()
+
+	batches := 0
+	for start := 0; start < len(nodes); start += batchSize {
+		end := start + batchSize
+		if end > len(nodes) {
+			end = len(nodes)
+		}
+		isLast := end == len(nodes)
+		mut := Mutation{
+			Kind: MutImportBatch,
+			ImportBatch: &ImportBatch{
+				Nodes:   nodes[start:end],
+				MaxZxid: maxZxid,
+				Compact: isLast,
+			},
+		}
+		raw, err := json.Marshal(mut)
+		if err != nil {
+			return batches, err
+		}
+		batchCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
+		resp, err := cli.Apply(batchCtx, raw, true)
+		cancel()
+		if err != nil {
+			return batches, fmt.Errorf("zap apply batch %d (%d..%d): %w", batches, start, end, err)
+		}
+		if !resp.OK {
+			return batches, fmt.Errorf("zap apply batch %d rejected: %s", batches, resp.Err)
+		}
+		batches++
+	}
+	return batches, nil
+}
+
 // ImportBatchesHTTP streams nodes in chunked gzipped ImportBatch requests to
 // a running Quasar Keeper admin endpoint (/admin/import-batch), committing
 // every chunk through 3-node BLS-12-381 + ML-DSA-65 Quasar consensus.
+// Prefer ImportBatchesZAP (`zap+pq://host:9234`) for zero-HTTP migrations.
 func ImportBatchesHTTP(ctx context.Context, adminURL string, nodes []ZNode, maxZxid int64, batchSize int) (int, error) {
 	if batchSize <= 0 {
 		batchSize = 2000

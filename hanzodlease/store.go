@@ -4,9 +4,11 @@
 // you may not use this file except in compliance with the License.
 
 // Package hanzodlease provides a fail-closed Pure-PQ mTLS 1.3 lease.Store
-// implementation backed by hanzod's dedicated `/v1/ha/leases` HTTPS listener
-// (port 9183). Non-hostNetwork cluster pods (edge/quasarHA, git-lease, s3, zt)
-// use this store instead of host loopback :3690 or Kubernetes datastore :2379.
+// backed by hanzod's native binary Pure-PQ ZAP writer-lease RPCs (`zap+pq://`,
+// opcodes `0x40`–`0x45` on Quasar ZAP port 9182), with explicit legacy HTTPS
+// `/v1/ha/leases` (port 9183) compatibility only when callers pass `http(s)://`
+// endpoints during rolling upgrades. Non-hostNetwork cluster pods (edge/quasarHA,
+// git-lease, s3, zt) use this store instead of host loopback :3690 or :2379.
 package hanzodlease
 
 import (
@@ -33,7 +35,17 @@ const (
 	maxRespBodyBytes  = 256 * 1024
 )
 
-// Config configures a hanzod `/v1/ha/leases` client.
+// Config configures a hanzod writer-lease client.
+//
+// Endpoint transport selection:
+//   - `zap+pq://host:port` (recommended): native binary Pure-PQ ZAP (`0x40`–`0x45`)
+//     over persistent mTLS 1.3 (`ML-KEM-1024` + FIPS 204 `ML-DSA`). Fails closed
+//     with kine.ErrPQConfigRequired if TLSConfig is nil.
+//   - `zap://host:port`: plaintext native binary ZAP (forbidden fail-closed with
+//     ErrPlainZAPForbidden whenever RequirePQ or PurePQ is true).
+//   - bare `host:port`: uses native binary ZAP when UseZAP is true or port is 9182;
+//     otherwise falls back to HTTPS/HTTP for backwards compatibility.
+//   - `https://...` / `http://...`: legacy `/v1/ha/leases` HTTP/JSON compatibility.
 type Config struct {
 	Endpoints []string
 	Service   string
@@ -42,17 +54,20 @@ type Config struct {
 	TLSConfig *tls.Config
 	RequirePQ bool
 	PurePQ    bool
+	UseZAP    bool
 	Timeout   time.Duration
 }
 
-// Store implements lease.Store against hanzod's `/v1/ha/leases` API with
-// round-robin failover across cluster nodes.
+// Store implements lease.Store against hanzod over native binary Pure-PQ ZAP
+// (`0x40`–`0x45`, default for `zap+pq://` and `UseZAP: true`) or legacy HTTPS
+// `/v1/ha/leases` with round-robin failover across cluster nodes.
 type Store struct {
 	endpoints []string
 	service   string
 	token     string
 	tokenFile string
 	client    *http.Client
+	zapClient *zapLeaseTransport
 
 	mu  sync.Mutex
 	idx int
@@ -60,38 +75,78 @@ type Store struct {
 
 var _ lease.Store = (*Store)(nil)
 
-// NewStore builds a hanzod `/v1/ha/leases` lease.Store. When RequirePQ or
-// PurePQ is true and TLSConfig is nil, it fails closed with kine.ErrPQConfigRequired.
+// NewStore builds a hanzod lease.Store. When RequirePQ, PurePQ, or any `zap+pq://`
+// endpoint is set and TLSConfig is nil, it fails closed with kine.ErrPQConfigRequired.
 func NewStore(cfg Config) (*Store, error) {
+	requirePQ := cfg.RequirePQ || cfg.PurePQ
+	purePQ := cfg.PurePQ
+
+	zapMode := cfg.UseZAP
+	httpMode := false
 	eps := make([]string, 0, len(cfg.Endpoints))
 	for _, raw := range cfg.Endpoints {
 		ep := strings.TrimSpace(raw)
 		if ep == "" {
 			continue
 		}
-		if !strings.Contains(ep, "://") {
-			if cfg.TLSConfig != nil || cfg.RequirePQ || cfg.PurePQ {
-				ep = "https://" + ep
+		lower := strings.ToLower(ep)
+		switch {
+		case strings.HasPrefix(lower, "zap+pq://"):
+			zapMode = true
+			requirePQ = true
+			purePQ = true
+			host := strings.TrimRight(ep[len("zap+pq://"):], "/")
+			if host == "" {
+				return nil, errors.New("hanzodlease: empty zap+pq:// host")
+			}
+			eps = append(eps, host)
+		case strings.HasPrefix(lower, "zap://"):
+			if requirePQ {
+				return nil, ErrPlainZAPForbidden
+			}
+			zapMode = true
+			host := strings.TrimRight(ep[len("zap://"):], "/")
+			if host == "" {
+				return nil, errors.New("hanzodlease: empty zap:// host")
+			}
+			eps = append(eps, host)
+		case strings.HasPrefix(lower, "https://") || strings.HasPrefix(lower, "http://"):
+			httpMode = true
+			ep = strings.TrimRight(ep, "/")
+			ep = strings.TrimSuffix(ep, "/v1/ha/leases")
+			ep = strings.TrimSuffix(ep, "/v1/ha")
+			eps = append(eps, ep)
+		default:
+			if zapMode || strings.HasSuffix(ep, ":9182") {
+				zapMode = true
+				eps = append(eps, strings.TrimRight(ep, "/"))
 			} else {
-				ep = "http://" + ep
+				httpMode = true
+				if cfg.TLSConfig != nil || requirePQ {
+					ep = "https://" + ep
+				} else {
+					ep = "http://" + ep
+				}
+				ep = strings.TrimRight(ep, "/")
+				ep = strings.TrimSuffix(ep, "/v1/ha/leases")
+				ep = strings.TrimSuffix(ep, "/v1/ha")
+				eps = append(eps, ep)
 			}
 		}
-		ep = strings.TrimRight(ep, "/")
-		ep = strings.TrimSuffix(ep, "/v1/ha/leases")
-		ep = strings.TrimSuffix(ep, "/v1/ha")
-		eps = append(eps, ep)
 	}
 	if len(eps) == 0 {
 		return nil, errors.New("hanzodlease: at least one endpoint is required")
 	}
+	if zapMode && httpMode {
+		return nil, errors.New("hanzodlease: cannot mix zap+pq:// and http(s):// endpoints in one Store")
+	}
 
-	requirePQ := cfg.RequirePQ || cfg.PurePQ
 	if requirePQ && cfg.TLSConfig == nil {
 		return nil, kine.ErrPQConfigRequired
 	}
 	var tlsCfg *tls.Config
 	if cfg.TLSConfig != nil {
-		if cfg.PurePQ {
+		if purePQ {
 			tlsCfg = kine.PurePQTLSConfig(cfg.TLSConfig)
 		} else {
 			tlsCfg = kine.PQTLSConfig(cfg.TLSConfig)
@@ -101,6 +156,18 @@ func NewStore(cfg Config) (*Store, error) {
 	timeout := cfg.Timeout
 	if timeout <= 0 {
 		timeout = DefaultTimeout
+	}
+
+	if zapMode {
+		zt, err := newZAPLeaseTransport(tlsCfg, timeout)
+		if err != nil {
+			return nil, err
+		}
+		return &Store{
+			endpoints: eps,
+			service:   strings.TrimSpace(cfg.Service),
+			zapClient: zt,
+		}, nil
 	}
 
 	return &Store{
@@ -120,8 +187,11 @@ func NewStore(cfg Config) (*Store, error) {
 	}, nil
 }
 
-// Close closes idle HTTP connections.
+// Close closes the underlying persistent ZAP node or idle HTTP connections.
 func (s *Store) Close() error {
+	if s.zapClient != nil {
+		return s.zapClient.close()
+	}
 	if s.client != nil {
 		s.client.CloseIdleConnections()
 	}
@@ -243,7 +313,61 @@ func (s *Store) doJSON(ctx context.Context, method, path string, payload any) (i
 	return 0, apiResponse{}, fmt.Errorf("%w: %v", lease.ErrQuorumLost, lastErr)
 }
 
+func decodeZAPRecord(resp ZAPLeaseResponse) (lease.Record, error) {
+	if !resp.Exists || len(resp.Value) == 0 || string(resp.Value) == "null" {
+		return lease.Record{Exists: false, ModRev: resp.ModRev}, nil
+	}
+	var wl lease.WriterLease
+	if err := json.Unmarshal(resp.Value, &wl); err != nil {
+		return lease.Record{}, fmt.Errorf("hanzodlease zap: decode writer lease: %w", err)
+	}
+	return lease.Record{
+		Lease:  wl,
+		ModRev: resp.ModRev,
+		Exists: true,
+	}, nil
+}
+
+func (s *Store) doZAP(ctx context.Context, op uint16, payload []byte) (ZAPLeaseResponse, error) {
+	var lastErr error
+	for _, ep := range s.orderedEndpoints() {
+		if ctx.Err() != nil {
+			return ZAPLeaseResponse{}, ctx.Err()
+		}
+		resp, err := s.zapClient.call(ctx, ep, op, payload)
+		if err != nil {
+			lastErr = err
+			s.advanceEndpoint()
+			continue
+		}
+		if resp.ErrCode == LeaseErrUnavailable {
+			lastErr = fmt.Errorf("hanzodlease zap: %s unavailable: %s", ep, resp.Err)
+			s.advanceEndpoint()
+			continue
+		}
+		return resp, nil
+	}
+	if lastErr == nil {
+		lastErr = lease.ErrQuorumLost
+	}
+	return ZAPLeaseResponse{}, fmt.Errorf("%w: %v", lease.ErrQuorumLost, lastErr)
+}
+
 func (s *Store) Get(ctx context.Context, key string) (lease.Record, error) {
+	if s.zapClient != nil {
+		req, err := EncodeLeaseGetReq(key)
+		if err != nil {
+			return lease.Record{}, err
+		}
+		resp, err := s.doZAP(ctx, ZAPOpLeaseGet, req)
+		if err != nil {
+			return lease.Record{}, err
+		}
+		if !resp.OK || resp.ErrCode != LeaseErrOK {
+			return lease.Record{}, fmt.Errorf("hanzodlease zap: get %s: code=%d (%s)", key, resp.ErrCode, resp.Err)
+		}
+		return decodeZAPRecord(resp)
+	}
 	status, parsed, err := s.doJSON(ctx, http.MethodGet, "/v1/ha/leases?key="+url.QueryEscape(key), nil)
 	if err != nil {
 		return lease.Record{}, err
@@ -255,6 +379,28 @@ func (s *Store) Get(ctx context.Context, key string) (lease.Record, error) {
 }
 
 func (s *Store) Create(ctx context.Context, key string, next lease.WriterLease) (bool, lease.Record, error) {
+	if s.zapClient != nil {
+		valBytes, err := json.Marshal(next)
+		if err != nil {
+			return false, lease.Record{}, err
+		}
+		req, err := EncodeLeaseCreateReq(key, s.service, valBytes)
+		if err != nil {
+			return false, lease.Record{}, err
+		}
+		resp, err := s.doZAP(ctx, ZAPOpLeaseCreate, req)
+		if err != nil {
+			return false, lease.Record{}, err
+		}
+		rec, decErr := decodeZAPRecord(resp)
+		if resp.OK && resp.ErrCode == LeaseErrOK {
+			return true, rec, decErr
+		}
+		if resp.ErrCode == LeaseErrConflict {
+			return false, rec, decErr
+		}
+		return false, lease.Record{}, fmt.Errorf("hanzodlease zap: create %s: code=%d (%s)", key, resp.ErrCode, resp.Err)
+	}
 	body := map[string]any{
 		"key":   key,
 		"value": next,
@@ -277,6 +423,31 @@ func (s *Store) Create(ctx context.Context, key string, next lease.WriterLease) 
 }
 
 func (s *Store) CompareAndSwap(ctx context.Context, key string, expectedModRev int64, next lease.WriterLease) (bool, lease.Record, error) {
+	if s.zapClient != nil {
+		valBytes, err := json.Marshal(next)
+		if err != nil {
+			return false, lease.Record{}, err
+		}
+		req, err := EncodeLeaseCASReq(key, expectedModRev, s.service, valBytes)
+		if err != nil {
+			return false, lease.Record{}, err
+		}
+		resp, err := s.doZAP(ctx, ZAPOpLeaseCAS, req)
+		if err != nil {
+			return false, lease.Record{}, err
+		}
+		rec, decErr := decodeZAPRecord(resp)
+		if resp.OK && resp.ErrCode == LeaseErrOK {
+			return true, rec, decErr
+		}
+		if resp.ErrCode == LeaseErrStaleEpoch {
+			return false, rec, lease.ErrStaleEpoch
+		}
+		if resp.ErrCode == LeaseErrConflict {
+			return false, rec, decErr
+		}
+		return false, lease.Record{}, fmt.Errorf("hanzodlease zap: cas %s: code=%d (%s)", key, resp.ErrCode, resp.Err)
+	}
 	body := map[string]any{
 		"key":              key,
 		"expected_mod_rev": expectedModRev,

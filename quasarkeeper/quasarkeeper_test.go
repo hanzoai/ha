@@ -1157,3 +1157,53 @@ func TestThreeNodeDeterminismFuzzAndFailClosedResync(t *testing.T) {
 		t.Fatalf("corrupted znode still present after fail-closed resync: err=%d", r.Err)
 	}
 }
+
+func TestImportBatchesZAPPurePQ(t *testing.T) {
+	dstServers, dstKeys, _, pki := startThreeNodePurePQCluster(t, false)
+	cliTLS, err := pki.NodeTLSConfig("qk-0")
+	if err != nil {
+		t.Fatalf("NodeTLSConfig: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	// Fail closed when purePQ=true and TLSConfig is nil or plain zap:// is requested.
+	if _, err := ImportBatchesZAP(ctx, "zap+pq://"+dstKeys[0].ZAPAddr, nil, true, nil, 0, 10); err == nil {
+		t.Fatal("expected fail-closed error for zap+pq:// without TLSConfig")
+	}
+	if _, err := ImportBatchesZAP(ctx, "zap://"+dstKeys[0].ZAPAddr, cliTLS, true, nil, 0, 10); err == nil {
+		t.Fatal("expected fail-closed error for plain zap:// when purePQ=true")
+	}
+
+	nodes := []ZNode{
+		{Path: "/datastore"},
+		{Path: "/datastore/tables"},
+		{Path: "/datastore/tables/zap_mig"},
+		{Path: "/datastore/tables/zap_mig/metadata", Data: []byte("native-pure-pq-zap-v1"), Stat: Stat{Version: 3}},
+	}
+	const targetZxid = int64(9000)
+
+	batches, err := ImportBatchesZAP(ctx, "zap+pq://"+dstKeys[0].ZAPAddr, cliTLS, true, nodes, targetZxid, 2)
+	if err != nil {
+		t.Fatalf("ImportBatchesZAP: %v", err)
+	}
+	if batches != 2 {
+		t.Fatalf("batches=%d, want 2", batches)
+	}
+
+	// Verify every replica received the imported znodes via 3-node Quasar PQ consensus.
+	for i, srv := range dstServers {
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			r, _ := srv.Engine().Tree().Read(Request{Op: OpGet, Path: "/datastore/tables/zap_mig/metadata"})
+			if r.Err == ErrZOK && bytes.Equal(r.Data, []byte("native-pure-pq-zap-v1")) && r.Stat.Version == 3 {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("replica %d did not converge imported znode: err=%d data=%q ver=%d", i, r.Err, string(r.Data), r.Stat.Version)
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+	}
+}

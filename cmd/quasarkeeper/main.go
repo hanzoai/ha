@@ -314,18 +314,22 @@ func runServer(args []string) {
 func runMigrate(args []string) {
 	fs := flag.NewFlagSet("migrate", flag.ExitOnError)
 	var (
-		fromAddr    = fs.String("from", "", "source ZooKeeper/ClickHouse Keeper host:port (e.g. datastore-1.datastore-headless.hanzo.svc.cluster.local:9181)")
-		toAdminURL  = fs.String("to", "", "target Quasar Keeper admin HTTP URL (e.g. http://quasarkeeper-0.quasarkeeper-headless.hanzo.svc.cluster.local:8080)")
-		verifyAddrs = fs.String("verify-addrs", "", "comma-separated target Quasar Keeper :9181 addresses for byte-for-byte spot-check verification")
-		rootPath    = fs.String("root", "/datastore", "root znode subtree to export and migrate")
-		workers     = fs.Int("workers", 16, "concurrent ZooKeeper export workers")
-		batchSize   = fs.Int("batch-size", 2000, "znodes per Quasar-certified commit batch")
-		samples     = fs.Int("verify-samples", 100, "number of critical znodes to verify byte-for-byte per target node")
+		fromAddr      = fs.String("from", "", "source ZooKeeper/ClickHouse Keeper host:port (e.g. datastore-1.datastore-headless.hanzo.svc.cluster.local:9181)")
+		toTarget      = fs.String("to", "", "target Quasar Keeper Pure-PQ ZAP endpoint (e.g. zap+pq://quasarkeeper-0.quasarkeeper-headless.hanzo.svc.cluster.local:9234) or legacy admin HTTP URL")
+		verifyAddrs   = fs.String("verify-addrs", "", "comma-separated target Quasar Keeper :9181 addresses for byte-for-byte spot-check verification")
+		rootPath      = fs.String("root", "/datastore", "root znode subtree to export and migrate")
+		workers       = fs.Int("workers", 16, "concurrent ZooKeeper export workers")
+		batchSize     = fs.Int("batch-size", 2000, "znodes per Quasar-certified commit batch")
+		samples       = fs.Int("verify-samples", 100, "number of critical znodes to verify byte-for-byte per target node")
+		certFile      = fs.String("tls-cert", envOr("QUASAR_KEEPER_TLS_CERT", ""), "ML-DSA-65 leaf cert PEM for Pure-PQ mTLS ZAP")
+		keyFile       = fs.String("tls-key", envOr("QUASAR_KEEPER_TLS_KEY", ""), "ML-DSA-65 leaf key PEM for Pure-PQ mTLS ZAP")
+		caFile        = fs.String("tls-ca", envOr("QUASAR_KEEPER_TLS_CA", ""), "ML-DSA-65 CA bundle PEM for Pure-PQ mTLS ZAP")
+		tlsServerName = fs.String("tls-server-name", envOr("QUASAR_KEEPER_TLS_SERVER_NAME", defaultPQTLSServerName), "TLS ServerName verified on peer ML-DSA-65 certificates")
 	)
 	_ = fs.Parse(args)
 
-	if *fromAddr == "" || *toAdminURL == "" {
-		fmt.Fprintln(os.Stderr, "usage: quasarkeeper migrate --from host:9181 --to http://host:8080 [--verify-addrs h0:9181,h1:9181,h2:9181] [--root /datastore]")
+	if *fromAddr == "" || *toTarget == "" {
+		fmt.Fprintln(os.Stderr, "usage: quasarkeeper migrate --from host:9181 --to zap+pq://host:9234 [--verify-addrs h0:9181,h1:9181,h2:9181] [--root /datastore]")
 		os.Exit(2)
 	}
 
@@ -340,7 +344,27 @@ func runMigrate(args []string) {
 		stats.PersistentNodes, stats.SkippedEphNodes, stats.TotalDataBytes, stats.MaxZxid, stats.Duration.Round(time.Millisecond))
 
 	importStart := time.Now()
-	batches, err := quasarkeeper.ImportBatchesHTTP(ctx, *toAdminURL, nodes, stats.MaxZxid, *batchSize)
+	target := strings.TrimSpace(*toTarget)
+	lowerTarget := strings.ToLower(target)
+	var batches int
+	if strings.HasPrefix(lowerTarget, "http://") || strings.HasPrefix(lowerTarget, "https://") {
+		batches, err = quasarkeeper.ImportBatchesHTTP(ctx, target, nodes, stats.MaxZxid, *batchSize)
+	} else {
+		resolvedCert, resolvedKey, resolvedCA := resolveTLSPaths(*certFile, *keyFile, *caFile, envOr("HANZO_PQ_TLS_DIR", defaultPQTLSPath))
+		var tlsCfg *tls.Config
+		if resolvedCert != "" || resolvedKey != "" || resolvedCA != "" {
+			if resolvedCert == "" || resolvedKey == "" || resolvedCA == "" {
+				fmt.Fprintln(os.Stderr, "incomplete Pure-PQ TLS configuration: tls-cert, tls-key, and tls-ca are all required")
+				os.Exit(1)
+			}
+			tlsCfg, err = loadPurePQTLS(resolvedCert, resolvedKey, resolvedCA, *tlsServerName)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "load Pure-PQ TLS failed: %v\n", err)
+				os.Exit(1)
+			}
+		}
+		batches, err = quasarkeeper.ImportBatchesZAP(ctx, target, tlsCfg, true, nodes, stats.MaxZxid, *batchSize)
+	}
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "import failed after %d batches: %v\n", batches, err)
 		os.Exit(1)
