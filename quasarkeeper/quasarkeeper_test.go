@@ -9,6 +9,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -17,6 +19,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"hanzo.ai/ha/quasar"
 )
 
 // testZKClient is a minimal binary ZooKeeper / ClickHouse Keeper test client.
@@ -1168,7 +1172,13 @@ func TestImportBatchesZAPPurePQ(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
-	// Fail closed when purePQ=true and TLSConfig is nil or plain zap:// is requested.
+	// Fail closed when purePQ=true and TLSConfig is nil, plain zap://, or http(s):// is requested.
+	if _, err := ImportBatchesZAP(ctx, "http://127.0.0.1:8080", cliTLS, true, nil, 0, 10); !errors.Is(err, ErrHTTPMigrationForbidden) {
+		t.Fatalf("expected ErrHTTPMigrationForbidden for http://, got %v", err)
+	}
+	if _, err := ImportBatchesZAP(ctx, "https://127.0.0.1:8080", cliTLS, true, nil, 0, 10); !errors.Is(err, ErrHTTPMigrationForbidden) {
+		t.Fatalf("expected ErrHTTPMigrationForbidden for https://, got %v", err)
+	}
 	if _, err := ImportBatchesZAP(ctx, "zap+pq://"+dstKeys[0].ZAPAddr, nil, true, nil, 0, 10); err == nil {
 		t.Fatal("expected fail-closed error for zap+pq:// without TLSConfig")
 	}
@@ -1205,5 +1215,69 @@ func TestImportBatchesZAPPurePQ(t *testing.T) {
 			}
 			time.Sleep(50 * time.Millisecond)
 		}
+	}
+}
+
+type mockBatchApplier struct {
+	mu      sync.Mutex
+	batches []ImportBatch
+	failAt  int
+}
+
+func (m *mockBatchApplier) Apply(_ context.Context, payload []byte, includeCert bool) (quasar.ClientApplyResponse, error) {
+	if !includeCert {
+		return quasar.ClientApplyResponse{}, errors.New("expected includeCert=true")
+	}
+	var mut Mutation
+	if err := json.Unmarshal(payload, &mut); err != nil {
+		return quasar.ClientApplyResponse{}, err
+	}
+	if mut.Kind != MutImportBatch || mut.ImportBatch == nil {
+		return quasar.ClientApplyResponse{}, errors.New("expected MutImportBatch")
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	idx := len(m.batches)
+	if m.failAt >= 0 && idx == m.failAt {
+		return quasar.ClientApplyResponse{OK: false, Err: "quorum busy"}, nil
+	}
+	m.batches = append(m.batches, *mut.ImportBatch)
+	return quasar.ClientApplyResponse{OK: true}, nil
+}
+
+func TestImportBatchesWithApplier(t *testing.T) {
+	ctx := context.Background()
+	nodes := []ZNode{
+		{Path: "/a"},
+		{Path: "/a/1"},
+		{Path: "/a/2"},
+		{Path: "/a/3"},
+		{Path: "/a/4"},
+	}
+
+	if _, err := ImportBatchesWithApplier(ctx, nil, nodes, 55, 2); err == nil {
+		t.Fatal("expected error for nil BatchApplier")
+	}
+
+	mock := &mockBatchApplier{failAt: -1}
+	n, err := ImportBatchesWithApplier(ctx, mock, nodes, 55, 2)
+	if err != nil {
+		t.Fatalf("ImportBatchesWithApplier: %v", err)
+	}
+	if n != 3 || len(mock.batches) != 3 {
+		t.Fatalf("batches=%d (%d recorded), want 3", n, len(mock.batches))
+	}
+	if mock.batches[0].Compact || mock.batches[1].Compact || !mock.batches[2].Compact {
+		t.Fatalf("expected Compact=true only on last batch, got [%v, %v, %v]",
+			mock.batches[0].Compact, mock.batches[1].Compact, mock.batches[2].Compact)
+	}
+	if mock.batches[2].MaxZxid != 55 || len(mock.batches[2].Nodes) != 1 {
+		t.Fatalf("unexpected final batch: %+v", mock.batches[2])
+	}
+
+	failMock := &mockBatchApplier{failAt: 1}
+	n, err = ImportBatchesWithApplier(ctx, failMock, nodes, 55, 2)
+	if err == nil || n != 1 {
+		t.Fatalf("expected rejection on batch 1, got n=%d err=%v", n, err)
 	}
 }

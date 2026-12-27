@@ -330,7 +330,7 @@ func newZAPLeaseTransport(tlsCfg *tls.Config, timeout time.Duration) (*zapLeaseT
 	}, nil
 }
 
-func (t *zapLeaseTransport) close() error {
+func (t *zapLeaseTransport) Close() error {
 	t.mu.Lock()
 	if t.closed {
 		t.mu.Unlock()
@@ -394,7 +394,7 @@ func (t *zapLeaseTransport) dropPeer(addr string) {
 	t.mu.Unlock()
 }
 
-func (t *zapLeaseTransport) call(ctx context.Context, addr string, op uint16, payload []byte) (ZAPLeaseResponse, error) {
+func (t *zapLeaseTransport) Call(ctx context.Context, addr string, op uint16, payload []byte) (ZAPLeaseResponse, error) {
 	pid, err := t.ensurePeer(ctx, addr)
 	if err != nil {
 		return ZAPLeaseResponse{}, err

@@ -16,10 +16,6 @@ import (
 	"errors"
 	"math/big"
 	"net"
-	"net/http"
-	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -97,179 +93,6 @@ func generatePurePQTestPKI(t *testing.T) (serverTLS, clientTLS *tls.Config) {
 	return serverTLS, clientTLS
 }
 
-func TestNewStoreFailClosedWithoutTLS(t *testing.T) {
-	_, err := NewStore(Config{
-		Endpoints: []string{"https://127.0.0.1:9183"},
-		PurePQ:    true,
-	})
-	if !errors.Is(err, kine.ErrPQConfigRequired) {
-		t.Fatalf("expected ErrPQConfigRequired, got %v", err)
-	}
-}
-
-func TestPurePQMTLSStoreRoundTripAndFailover(t *testing.T) {
-	srvTLS, cliTLS := generatePurePQTestPKI(t)
-	tokFile := filepath.Join(t.TempDir(), "ha.token")
-	if err := os.WriteFile(tokFile, []byte("secret-lease-token\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	var (
-		mu      sync.Mutex
-		rev     int64
-		records = map[string]lease.Record{}
-	)
-
-	mux := http.NewServeMux()
-	mux.HandleFunc("/v1/ha/leases", func(w http.ResponseWriter, r *http.Request) {
-		key := r.URL.Query().Get("key")
-		mu.Lock()
-		rec, ok := records[key]
-		mu.Unlock()
-		if !ok {
-			_ = json.NewEncoder(w).Encode(map[string]any{"exists": false, "mod_rev": 0, "key": key})
-			return
-		}
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"exists":  true,
-			"mod_rev": rec.ModRev,
-			"key":     key,
-			"value":   rec.Lease,
-		})
-	})
-	mux.HandleFunc("/v1/ha/leases/create", func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != "Bearer secret-lease-token" {
-			w.WriteHeader(http.StatusUnauthorized)
-			_ = json.NewEncoder(w).Encode(map[string]any{"error": "unauthorized"})
-			return
-		}
-		var req struct {
-			Key   string            `json:"key"`
-			Value lease.WriterLease `json:"value"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			w.WriteHeader(http.StatusBadRequest)
-			return
-		}
-		mu.Lock()
-		defer mu.Unlock()
-		if cur, exists := records[req.Key]; exists {
-			w.WriteHeader(http.StatusConflict)
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"ok": false, "exists": true, "mod_rev": cur.ModRev, "key": req.Key, "value": cur.Lease,
-			})
-			return
-		}
-		rev++
-		records[req.Key] = lease.Record{Lease: req.Value, ModRev: rev, Exists: true}
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"ok": true, "exists": true, "mod_rev": rev, "key": req.Key, "value": req.Value,
-		})
-	})
-	mux.HandleFunc("/v1/ha/leases/cas", func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != "Bearer secret-lease-token" {
-			w.WriteHeader(http.StatusUnauthorized)
-			return
-		}
-		var req struct {
-			Key            string            `json:"key"`
-			ExpectedModRev int64             `json:"expected_mod_rev"`
-			Value          lease.WriterLease `json:"value"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			w.WriteHeader(http.StatusBadRequest)
-			return
-		}
-		mu.Lock()
-		defer mu.Unlock()
-		cur, exists := records[req.Key]
-		if !exists || cur.ModRev != req.ExpectedModRev {
-			w.WriteHeader(http.StatusConflict)
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"ok": false, "exists": exists, "mod_rev": cur.ModRev, "key": req.Key, "value": cur.Lease,
-			})
-			return
-		}
-		if req.Value.Epoch < cur.Lease.Epoch {
-			w.WriteHeader(http.StatusConflict)
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"ok": false, "exists": true, "mod_rev": cur.ModRev, "key": req.Key, "error": "stale or regressive epoch", "value": cur.Lease,
-			})
-			return
-		}
-		rev++
-		records[req.Key] = lease.Record{Lease: req.Value, ModRev: rev, Exists: true}
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"ok": true, "exists": true, "mod_rev": rev, "key": req.Key, "value": req.Value,
-		})
-	})
-
-	srv := httptest.NewUnstartedServer(mux)
-	srv.TLS = srvTLS
-	srv.StartTLS()
-	defer srv.Close()
-
-	// Include a dead first endpoint to prove round-robin failover over Pure-PQ mTLS.
-	store, err := NewStore(Config{
-		Endpoints: []string{"https://127.0.0.1:1", srv.URL},
-		Service:   "git",
-		TokenFile: tokFile,
-		TLSConfig: cliTLS,
-		PurePQ:    true,
-		Timeout:   2 * time.Second,
-	})
-	if err != nil {
-		t.Fatalf("NewStore: %v", err)
-	}
-	defer store.Close()
-
-	ctx := context.Background()
-	key := "/hanzo/ha/git/writer"
-
-	rec, err := store.Get(ctx, key)
-	if err != nil || rec.Exists {
-		t.Fatalf("expected absent lease, got rec=%+v err=%v", rec, err)
-	}
-
-	w1 := lease.WriterLease{
-		Key:       key,
-		Node:      "dgx",
-		Addr:      "10.42.2.50:3030",
-		Epoch:     1,
-		TTLSec:    30,
-		ExpiresAt: time.Now().Add(30 * time.Second).UTC(),
-		UpdatedAt: time.Now().UTC(),
-	}
-	ok, created, err := store.Create(ctx, key, w1)
-	if err != nil || !ok || !created.Exists || created.ModRev != 1 {
-		t.Fatalf("Create failed: ok=%v rec=%+v err=%v", ok, created, err)
-	}
-
-	// Duplicate create returns ok=false with current record.
-	ok, cur, err := store.Create(ctx, key, w1)
-	if err != nil || ok || cur.ModRev != 1 {
-		t.Fatalf("duplicate Create: ok=%v rec=%+v err=%v", ok, cur, err)
-	}
-
-	// CAS advances epoch.
-	w2 := w1
-	w2.Node = "evo"
-	w2.Addr = "10.42.1.60:3030"
-	w2.Epoch = 2
-	ok, swapped, err := store.CompareAndSwap(ctx, key, created.ModRev, w2)
-	if err != nil || !ok || swapped.ModRev != 2 || swapped.Lease.Node != "evo" {
-		t.Fatalf("CAS failed: ok=%v rec=%+v err=%v", ok, swapped, err)
-	}
-
-	// Regressive epoch maps to lease.ErrStaleEpoch.
-	wBad := w2
-	wBad.Epoch = 1
-	ok, _, err = store.CompareAndSwap(ctx, key, swapped.ModRev, wBad)
-	if ok || !errors.Is(err, lease.ErrStaleEpoch) {
-		t.Fatalf("expected ErrStaleEpoch, got ok=%v err=%v", ok, err)
-	}
-}
-
 func freeLocalAddr(t *testing.T) string {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -282,6 +105,20 @@ func freeLocalAddr(t *testing.T) string {
 }
 
 func TestNewStoreZAPFailClosedGuards(t *testing.T) {
+	_, cliTLS := generatePurePQTestPKI(t)
+
+	// Plaintext http:// and legacy https:// endpoints MUST fail closed.
+	for _, ep := range []string{"http://127.0.0.1:9183", "https://127.0.0.1:9183", "HTTPS://hanzod.internal:9183/v1/ha/leases"} {
+		_, err := NewStore(Config{
+			Endpoints: []string{ep},
+			TLSConfig: cliTLS,
+			PurePQ:    true,
+		})
+		if !errors.Is(err, ErrHTTPTransportForbidden) {
+			t.Fatalf("endpoint %q: expected ErrHTTPTransportForbidden, got %v", ep, err)
+		}
+	}
+
 	// zap+pq:// without TLS fails closed with ErrPQConfigRequired.
 	_, err := NewStore(Config{
 		Endpoints: []string{"zap+pq://127.0.0.1:9182"},
@@ -290,25 +127,34 @@ func TestNewStoreZAPFailClosedGuards(t *testing.T) {
 		t.Fatalf("expected ErrPQConfigRequired for zap+pq:// without TLS, got %v", err)
 	}
 
-	// Plain zap:// with PurePQ=true fails closed with ErrPlainZAPForbidden.
-	_, cliTLS := generatePurePQTestPKI(t)
+	// Bare endpoint with PurePQ=true and nil TLS fails closed.
 	_, err = NewStore(Config{
-		Endpoints: []string{"zap://127.0.0.1:9182"},
-		TLSConfig: cliTLS,
+		Endpoints: []string{"127.0.0.1:9182"},
 		PurePQ:    true,
 	})
-	if !errors.Is(err, ErrPlainZAPForbidden) {
-		t.Fatalf("expected ErrPlainZAPForbidden for zap:// with PurePQ=true, got %v", err)
+	if !errors.Is(err, kine.ErrPQConfigRequired) {
+		t.Fatalf("expected ErrPQConfigRequired for bare endpoint with PurePQ=true and nil TLS, got %v", err)
 	}
 
-	// Mixing zap+pq:// and https:// in one Store is rejected.
+	// Plain zap:// with PurePQ=true or RequirePQ=true fails closed with ErrPlainZAPForbidden.
+	for _, cfg := range []Config{
+		{Endpoints: []string{"zap://127.0.0.1:9182"}, TLSConfig: cliTLS, PurePQ: true},
+		{Endpoints: []string{"zap://127.0.0.1:9182"}, TLSConfig: cliTLS, RequirePQ: true},
+	} {
+		_, err = NewStore(cfg)
+		if !errors.Is(err, ErrPlainZAPForbidden) {
+			t.Fatalf("expected ErrPlainZAPForbidden for zap://, got %v", err)
+		}
+	}
+
+	// Mixing zap+pq:// and https:// is rejected fail-closed.
 	_, err = NewStore(Config{
 		Endpoints: []string{"zap+pq://127.0.0.1:9182", "https://127.0.0.1:9183"},
 		TLSConfig: cliTLS,
 		PurePQ:    true,
 	})
-	if err == nil {
-		t.Fatal("expected error when mixing zap+pq:// and https:// endpoints")
+	if !errors.Is(err, ErrHTTPTransportForbidden) {
+		t.Fatalf("expected ErrHTTPTransportForbidden when mixing zap+pq:// and https://, got %v", err)
 	}
 }
 
@@ -395,8 +241,8 @@ func TestPurePQZAPStoreRoundTripFailoverAndFencing(t *testing.T) {
 	}
 	defer store.Close()
 
-	if store.zapClient == nil || store.client != nil {
-		t.Fatalf("expected native ZAP transport (client=nil), got zap=%v http=%v", store.zapClient != nil, store.client != nil)
+	if store.transport == nil {
+		t.Fatal("expected native ZAP LeaseTransport")
 	}
 
 	ctx := context.Background()
@@ -462,5 +308,95 @@ func TestPurePQZAPStoreRoundTripFailoverAndFencing(t *testing.T) {
 	got, err := store.Get(ctx, key)
 	if err != nil || !got.Exists || got.ModRev != 2 || got.Lease.Epoch != 2 || got.Lease.Node != "evo" {
 		t.Fatalf("final ZAP Get mismatch: rec=%+v err=%v", got, err)
+	}
+
+	// Verify bare host:port also connects directly over Pure-PQ ZAP.
+	bareStore, err := NewStore(Config{
+		Endpoints: []string{addr},
+		Service:   "git",
+		TLSConfig: cliTLS,
+		PurePQ:    true,
+		Timeout:   2 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewStore(bare): %v", err)
+	}
+	defer bareStore.Close()
+	gotBare, err := bareStore.Get(ctx, key)
+	if err != nil || !gotBare.Exists || gotBare.ModRev != 2 {
+		t.Fatalf("bare Pure-PQ ZAP Get mismatch: rec=%+v err=%v", gotBare, err)
+	}
+}
+
+type mockLeaseTransport struct {
+	mu      sync.Mutex
+	calls   []string
+	handler func(addr string, op uint16, payload []byte) (ZAPLeaseResponse, error)
+	closed  bool
+}
+
+func (m *mockLeaseTransport) Call(_ context.Context, addr string, op uint16, payload []byte) (ZAPLeaseResponse, error) {
+	m.mu.Lock()
+	m.calls = append(m.calls, addr)
+	h := m.handler
+	m.mu.Unlock()
+	return h(addr, op, payload)
+}
+
+func (m *mockLeaseTransport) Close() error {
+	m.mu.Lock()
+	m.closed = true
+	m.mu.Unlock()
+	return nil
+}
+
+func TestStoreCustomLeaseTransportInterface(t *testing.T) {
+	wl := lease.WriterLease{
+		Key:   "/hanzo/ha/s3/writer",
+		Node:  "van",
+		Epoch: 4,
+	}
+	valRaw, _ := json.Marshal(wl)
+	mock := &mockLeaseTransport{
+		handler: func(addr string, op uint16, _ []byte) (ZAPLeaseResponse, error) {
+			if addr == "node-a:9182" {
+				return ZAPLeaseResponse{ErrCode: LeaseErrUnavailable, Err: "restarting"}, nil
+			}
+			if op != ZAPOpLeaseGet {
+				return ZAPLeaseResponse{ErrCode: LeaseErrMalformed, Err: "unexpected op"}, nil
+			}
+			return ZAPLeaseResponse{
+				OK:      true,
+				Exists:  true,
+				ErrCode: LeaseErrOK,
+				ModRev:  9,
+				Value:   valRaw,
+			}, nil
+		},
+	}
+
+	store, err := NewStore(Config{
+		Endpoints: []string{"zap+pq://node-a:9182", "zap+pq://node-b:9182"},
+		Service:   "s3",
+		Transport: mock,
+	})
+	if err != nil {
+		t.Fatalf("NewStore(custom transport): %v", err)
+	}
+
+	rec, err := store.Get(context.Background(), "/hanzo/ha/s3/writer")
+	if err != nil {
+		t.Fatalf("Get via custom LeaseTransport: %v", err)
+	}
+	if !rec.Exists || rec.ModRev != 9 || rec.Lease.Node != "van" || rec.Lease.Epoch != 4 {
+		t.Fatalf("unexpected record: %+v", rec)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	mock.mu.Lock()
+	defer mock.mu.Unlock()
+	if !mock.closed || len(mock.calls) != 2 || mock.calls[0] != "node-a:9182" || mock.calls[1] != "node-b:9182" {
+		t.Fatalf("expected failover from node-a -> node-b and close: closed=%v calls=%v", mock.closed, mock.calls)
 	}
 }

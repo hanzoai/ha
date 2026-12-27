@@ -7,7 +7,6 @@ package quasarkeeper
 
 import (
 	"bytes"
-	"compress/gzip"
 	"context"
 	"crypto/tls"
 	"encoding/binary"
@@ -16,7 +15,6 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"net/http"
 	"sort"
 	"strings"
 	"sync"
@@ -26,6 +24,17 @@ import (
 	"hanzo.ai/ha/kine"
 	"hanzo.ai/ha/quasar"
 )
+
+// ErrHTTPMigrationForbidden is returned fail-closed when a caller targets an
+// http:// or https:// endpoint. Cluster snapshot migration uses native Pure-PQ
+// binary ZAP (`zap+pq://`) exclusively.
+var ErrHTTPMigrationForbidden = errors.New("quasarkeeper: http(s):// migration is forbidden; use native Pure-PQ ZAP (zap+pq://)")
+
+// BatchApplier submits serialized Quasar Keeper migration batches over native
+// Pure-PQ binary ZAP. *quasar.ZAPClient satisfies this interface.
+type BatchApplier interface {
+	Apply(ctx context.Context, payload []byte, includeCert bool) (quasar.ClientApplyResponse, error)
+}
 
 // zkWireClient is a lightweight synchronous binary ZooKeeper protocol client
 // (protocol version 0, uncompressed) used for high-speed znode export and
@@ -385,12 +394,11 @@ func ExportSubtree(ctx context.Context, addr, rootPath string, workers int) ([]Z
 // Quasar Keeper's ZAP listener (e.g. `zap+pq://host:9234`), committing every
 // chunk through 3-node BLS-12-381 + ML-DSA-65 Quasar consensus with zero HTTP.
 func ImportBatchesZAP(ctx context.Context, zapEndpoint string, tlsCfg *tls.Config, purePQ bool, nodes []ZNode, maxZxid int64, batchSize int) (int, error) {
-	if batchSize <= 0 {
-		batchSize = 2000
-	}
 	ep := strings.TrimSpace(zapEndpoint)
 	lower := strings.ToLower(ep)
 	switch {
+	case strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://"):
+		return 0, ErrHTTPMigrationForbidden
 	case strings.HasPrefix(lower, "zap+pq://"):
 		purePQ = true
 		ep = strings.TrimRight(ep[len("zap+pq://"):], "/")
@@ -417,6 +425,20 @@ func ImportBatchesZAP(ctx context.Context, zapEndpoint string, tlsCfg *tls.Confi
 	}
 	defer cli.Close()
 
+	return ImportBatchesWithApplier(ctx, cli, nodes, maxZxid, batchSize)
+}
+
+// ImportBatchesWithApplier streams nodes in chunked ImportBatch mutations over
+// applier (typically a Pure-PQ *quasar.ZAPClient), committing every chunk
+// through Quasar consensus with zero HTTP/JSON transport hops.
+func ImportBatchesWithApplier(ctx context.Context, applier BatchApplier, nodes []ZNode, maxZxid int64, batchSize int) (int, error) {
+	if applier == nil {
+		return 0, errors.New("quasarkeeper: nil BatchApplier")
+	}
+	if batchSize <= 0 {
+		batchSize = 2000
+	}
+
 	batches := 0
 	for start := 0; start < len(nodes); start += batchSize {
 		end := start + batchSize
@@ -437,72 +459,13 @@ func ImportBatchesZAP(ctx context.Context, zapEndpoint string, tlsCfg *tls.Confi
 			return batches, err
 		}
 		batchCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
-		resp, err := cli.Apply(batchCtx, raw, true)
+		resp, err := applier.Apply(batchCtx, raw, true)
 		cancel()
 		if err != nil {
 			return batches, fmt.Errorf("zap apply batch %d (%d..%d): %w", batches, start, end, err)
 		}
 		if !resp.OK {
 			return batches, fmt.Errorf("zap apply batch %d rejected: %s", batches, resp.Err)
-		}
-		batches++
-	}
-	return batches, nil
-}
-
-// ImportBatchesHTTP streams nodes in chunked gzipped ImportBatch requests to
-// a running Quasar Keeper admin endpoint (/admin/import-batch), committing
-// every chunk through 3-node BLS-12-381 + ML-DSA-65 Quasar consensus.
-// Prefer ImportBatchesZAP (`zap+pq://host:9234`) for zero-HTTP migrations.
-func ImportBatchesHTTP(ctx context.Context, adminURL string, nodes []ZNode, maxZxid int64, batchSize int) (int, error) {
-	if batchSize <= 0 {
-		batchSize = 2000
-	}
-	endpoint := strings.TrimRight(adminURL, "/") + "/admin/import-batch"
-	client := &http.Client{Timeout: 60 * time.Second}
-
-	batches := 0
-	for start := 0; start < len(nodes); start += batchSize {
-		end := start + batchSize
-		if end > len(nodes) {
-			end = len(nodes)
-		}
-		isLast := end == len(nodes)
-		batch := ImportBatch{
-			Nodes:   nodes[start:end],
-			MaxZxid: maxZxid,
-			Compact: isLast,
-		}
-		raw, err := json.Marshal(batch)
-		if err != nil {
-			return batches, err
-		}
-		var gzBuf bytes.Buffer
-		gw, err := gzip.NewWriterLevel(&gzBuf, gzip.BestSpeed)
-		if err != nil {
-			return batches, err
-		}
-		if _, err := gw.Write(raw); err != nil {
-			return batches, err
-		}
-		if err := gw.Close(); err != nil {
-			return batches, err
-		}
-
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(gzBuf.Bytes()))
-		if err != nil {
-			return batches, err
-		}
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Content-Encoding", "gzip")
-		resp, err := client.Do(req)
-		if err != nil {
-			return batches, fmt.Errorf("post batch %d (%d..%d): %w", batches, start, end, err)
-		}
-		body, _ := io.ReadAll(resp.Body)
-		_ = resp.Body.Close()
-		if resp.StatusCode != http.StatusOK {
-			return batches, fmt.Errorf("post batch %d HTTP %d: %s", batches, resp.StatusCode, strings.TrimSpace(string(body)))
 		}
 		batches++
 	}
