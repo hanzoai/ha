@@ -8,6 +8,7 @@ package ingress
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -700,5 +701,55 @@ func TestDynamicProvider_CoalescesSharedStoreReadsPerReconcile(t *testing.T) {
 	}
 	if got := counted.reads.Load(); got != 1 {
 		t.Fatalf("expected Reconcile to coalesce shared (Store, LeaseKey) reads to 1, got %d", got)
+	}
+}
+
+// A pass costs one probe timeout however many backends are down, so a lease
+// reaches its route well before it expires.
+func TestDynamicProvider_DeadBackendsDoNotDelayLeases(t *testing.T) {
+	const timeout = 100 * time.Millisecond
+	dead := func(string) bool { time.Sleep(timeout); return false }
+
+	ctx := context.Background()
+	mem := lease.NewMemoryStore("s1")
+	now := time.Now()
+	prov := NewDynamicProvider(NewEpochConnectionTracker(), nil)
+	for i := range 8 {
+		name := fmt.Sprintf("writer-%d", i)
+		wl := lease.WriterLease{
+			Key: name, Node: "evo", Addr: "10.0.0.57:1280",
+			Epoch: 1, TTLSec: 30, UpdatedAt: now, ExpiresAt: now.Add(30 * time.Second),
+		}
+		if ok, _, err := mem.Create(ctx, name, wl); err != nil || !ok {
+			t.Fatalf("Create: ok=%v err=%v", ok, err)
+		}
+		probe := dead
+		if i == 0 {
+			probe = func(string) bool { return true }
+		}
+		if err := prov.RegisterPinnedWriter(PinnedWriterSpec{
+			Name: name, Protocol: ProtocolTCP, EntryPoint: name, Store: mem, LeaseKey: name, Probe: probe,
+		}); err != nil {
+			t.Fatalf("RegisterPinnedWriter: %v", err)
+		}
+		if err := prov.RegisterPool(PoolSpec{
+			Name: fmt.Sprintf("pool-%d", i), Protocol: ProtocolHTTP, EntryPoint: "pool",
+			Members: []ha.Member{{ID: "dgx", Addr: "10.0.0.19:1"}, {ID: "evo", Addr: "10.0.0.57:1"}},
+			Probe:   dead,
+		}); err != nil {
+			t.Fatalf("RegisterPool: %v", err)
+		}
+	}
+
+	start := time.Now()
+	snap := prov.Reconcile(ctx)
+	if took := time.Since(start); took > 5*timeout {
+		t.Fatalf("a pass over 23 dead backends took %s, want about %s", took, timeout)
+	}
+	if r := snap.Routes["writer-0"]; r.FencedClosed || len(r.Backends) != 1 {
+		t.Fatalf("live writer: %+v", r)
+	}
+	if r := snap.Routes["writer-1"]; !r.FencedClosed {
+		t.Fatalf("dead writer still routed: %+v", r)
 	}
 }

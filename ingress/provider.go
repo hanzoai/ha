@@ -328,6 +328,37 @@ func rewriteTargetPort(addr string, port int) (string, error) {
 	return net.JoinHostPort(host, strconv.Itoa(port)), nil
 }
 
+// probePools probes every member of every pool at once and reports, per pool,
+// the addresses that answered.
+func probePools(pools []PoolSpec) []map[string]bool {
+	alive := make([]map[string]bool, len(pools))
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	for i, pl := range pools {
+		alive[i] = make(map[string]bool)
+		addrs := make(map[string]struct{})
+		if pl.LocalMember != nil {
+			addrs[pl.LocalMember.Addr] = struct{}{}
+		}
+		for _, m := range pl.Members {
+			addrs[m.Addr] = struct{}{}
+		}
+		delete(addrs, "")
+		for addr := range addrs {
+			wg.Go(func() {
+				if pl.Probe != nil && !pl.Probe(addr) {
+					return
+				}
+				mu.Lock()
+				alive[i][addr] = true
+				mu.Unlock()
+			})
+		}
+	}
+	wg.Wait()
+	return alive
+}
+
 // Reconcile resolves every registered writer and pool route once, updates the
 // EpochConnectionTracker (draining stale-epoch sockets on failover or quorum
 // loss), and returns an atomic Snapshot.
@@ -345,14 +376,26 @@ func (p *DynamicProvider) Reconcile(ctx context.Context) Snapshot {
 
 	now := p.now().UTC()
 	routes := make(map[string]Route, len(writers)+len(pools))
+	// Writers are resolved and backends probed at once: a dead backend costs its
+	// own timeout and never delays a lease another route waits for.
+	var pass sync.WaitGroup
+	var routesMu sync.Mutex
+	setRoute := func(r Route) {
+		routesMu.Lock()
+		routes[r.Name] = r
+		routesMu.Unlock()
+	}
 	type cachedLeaseRead struct {
 		store lease.Store
 		key   string
 		rec   lease.Record
 		err   error
 	}
+	var readMu sync.Mutex
 	var readCache []cachedLeaseRead
 	getLease := func(store lease.Store, key string) (lease.Record, error) {
+		readMu.Lock()
+		defer readMu.Unlock()
 		for _, c := range readCache {
 			if c.store == store && c.key == key {
 				return c.rec, c.err
@@ -364,140 +407,140 @@ func (p *DynamicProvider) Reconcile(ctx context.Context) Snapshot {
 	}
 
 	for _, w := range writers {
-		leaseKey := strings.TrimSpace(w.LeaseKey)
-		if leaseKey == "" && w.Elector != nil {
-			leaseKey = w.Elector.Key()
-		}
-		r := Route{
-			Name:       w.Name,
-			Protocol:   w.Protocol,
-			Mode:       ModePinnedWriter,
-			EntryPoint: w.EntryPoint,
-			LeaseKey:   leaseKey,
-		}
-		failClosed := func(msg string) {
-			p.mu.Lock()
-			delete(p.lastLease, w.Name)
-			p.mu.Unlock()
-			r.FencedClosed = true
-			r.Error = msg
-			p.tracker.Fence(w.Name)
-			routes[w.Name] = r
-		}
+		pass.Go(func() {
+			leaseKey := strings.TrimSpace(w.LeaseKey)
+			if leaseKey == "" && w.Elector != nil {
+				leaseKey = w.Elector.Key()
+			}
+			r := Route{
+				Name:       w.Name,
+				Protocol:   w.Protocol,
+				Mode:       ModePinnedWriter,
+				EntryPoint: w.EntryPoint,
+				LeaseKey:   leaseKey,
+			}
+			failClosed := func(msg string) {
+				p.mu.Lock()
+				delete(p.lastLease, w.Name)
+				p.mu.Unlock()
+				r.FencedClosed = true
+				r.Error = msg
+				p.tracker.Fence(w.Name)
+				setRoute(r)
+			}
 
-		var wl lease.WriterLease
-		if w.Store != nil {
-			// Read-only observer path: NEVER mutates or claims a writer lease.
-			rec, err := getLease(w.Store, leaseKey)
-			if err != nil {
-				// On a transient lease-store RPC timeout, preserve the last
-				// Quasar-verified writer lease ONLY while it remains strictly
-				// unexpired (now < ExpiresAt) and the writer probe still passes.
-				// At ExpiresAt, or on probe/cert/epoch failure, we fail closed
-				// and drain immediately below.
-				p.mu.RLock()
-				prev, hasPrev := p.lastLease[w.Name]
-				p.mu.RUnlock()
-				if hasPrev && now.Before(prev.ExpiresAt) && !errors.Is(err, lease.ErrQuorumLost) {
-					wl = prev
-					r.Error = fmt.Sprintf("lease store transient read error (holding unexpired lease until %s): %v", prev.ExpiresAt.UTC().Format(time.RFC3339), err)
+			var wl lease.WriterLease
+			if w.Store != nil {
+				// Read-only observer path: NEVER mutates or claims a writer lease.
+				rec, err := getLease(w.Store, leaseKey)
+				if err != nil {
+					// On a transient lease-store RPC timeout, preserve the last
+					// Quasar-verified writer lease ONLY while it remains strictly
+					// unexpired (now < ExpiresAt) and the writer probe still passes.
+					// At ExpiresAt, or on probe/cert/epoch failure, we fail closed
+					// and drain immediately below.
+					p.mu.RLock()
+					prev, hasPrev := p.lastLease[w.Name]
+					p.mu.RUnlock()
+					if hasPrev && now.Before(prev.ExpiresAt) && !errors.Is(err, lease.ErrQuorumLost) {
+						wl = prev
+						r.Error = fmt.Sprintf("lease store transient read error (holding unexpired lease until %s): %v", prev.ExpiresAt.UTC().Format(time.RFC3339), err)
+					} else {
+						failClosed(fmt.Sprintf("lease store read failed: %v", err))
+						return
+					}
 				} else {
-					failClosed(fmt.Sprintf("lease store read failed: %v", err))
-					continue
+					if !rec.Exists {
+						failClosed("no active writer lease")
+						return
+					}
+					wl = rec.Lease
+					if wl.Key == "" {
+						wl.Key = leaseKey
+					}
 				}
 			} else {
-				if !rec.Exists {
-					failClosed("no active writer lease")
-					continue
+				dec, err := w.Elector.Reconcile(ctx)
+				if err != nil {
+					failClosed(err.Error())
+					return
 				}
-				wl = rec.Lease
-				if wl.Key == "" {
-					wl.Key = leaseKey
+				if isUnhealthyElectorSource(dec.Source) {
+					failClosed(fmt.Sprintf("writer lease not active (source=%s)", dec.Source))
+					return
+				}
+				wl = dec.Lease
+			}
+
+			if wl.Key != leaseKey {
+				failClosed(fmt.Sprintf("lease key mismatch got %q want %q", wl.Key, leaseKey))
+				return
+			}
+			if wl.Epoch == 0 || wl.Node == "" || wl.Addr == "" {
+				failClosed("incomplete writer lease (missing epoch, node, or addr)")
+				return
+			}
+			// FAIL CLOSED on expired or un-bounded lease.
+			if !now.Before(wl.ExpiresAt) {
+				failClosed(fmt.Sprintf("writer lease expired at %s", wl.ExpiresAt.UTC().Format(time.RFC3339)))
+				return
+			}
+			if w.Authority != nil {
+				if certErr := w.Authority.VerifyBoundLeaseGrant(wl.QuasarCert, wl.ToHaLease()); certErr != nil {
+					failClosed(certErr.Error())
+					return
 				}
 			}
-		} else {
-			dec, err := w.Elector.Reconcile(ctx)
-			if err != nil {
-				failClosed(err.Error())
-				continue
+			if fenceErr := p.fences.Admit(wl.ToHaLease()); fenceErr != nil {
+				failClosed(fenceErr.Error())
+				return
 			}
-			if isUnhealthyElectorSource(dec.Source) {
-				failClosed(fmt.Sprintf("writer lease not active (source=%s)", dec.Source))
-				continue
+
+			targetAddr, portErr := rewriteTargetPort(wl.Addr, w.TargetPort)
+			if portErr != nil {
+				failClosed(portErr.Error())
+				return
 			}
-			wl = dec.Lease
-		}
 
-		if wl.Key != leaseKey {
-			failClosed(fmt.Sprintf("lease key mismatch got %q want %q", wl.Key, leaseKey))
-			continue
-		}
-		if wl.Epoch == 0 || wl.Node == "" || wl.Addr == "" {
-			failClosed("incomplete writer lease (missing epoch, node, or addr)")
-			continue
-		}
-		// FAIL CLOSED on expired or un-bounded lease.
-		if !now.Before(wl.ExpiresAt) {
-			failClosed(fmt.Sprintf("writer lease expired at %s", wl.ExpiresAt.UTC().Format(time.RFC3339)))
-			continue
-		}
-		if w.Authority != nil {
-			if certErr := w.Authority.VerifyBoundLeaseGrant(wl.QuasarCert, wl.ToHaLease()); certErr != nil {
-				failClosed(certErr.Error())
-				continue
+			healthy := true
+			if w.Probe != nil {
+				healthy = w.Probe(targetAddr)
 			}
-		}
-		if fenceErr := p.fences.Admit(wl.ToHaLease()); fenceErr != nil {
-			failClosed(fenceErr.Error())
-			continue
-		}
-
-		targetAddr, portErr := rewriteTargetPort(wl.Addr, w.TargetPort)
-		if portErr != nil {
-			failClosed(portErr.Error())
-			continue
-		}
-
-		healthy := true
-		if w.Probe != nil {
-			healthy = w.Probe(targetAddr)
-		}
-		r.WriterEpoch = wl.Epoch
-		r.ExpiresAt = wl.ExpiresAt.UTC()
-		r.QuasarCert = wl.QuasarCert
-		if healthy {
-			p.mu.Lock()
-			p.lastLease[w.Name] = wl
-			p.mu.Unlock()
-			// Advance epoch fence on connection tracker (closes stale epoch sockets).
-			p.tracker.AdvanceEpoch(w.Name, wl.Epoch)
-			r.Backends = []Backend{{
-				NodeID:  wl.Node,
-				Address: targetAddr,
-				Healthy: true,
-				Weight:  1,
-			}}
-		} else {
-			failClosed("active lease holder failed live probe")
-			continue
-		}
-		routes[w.Name] = r
+			r.WriterEpoch = wl.Epoch
+			r.ExpiresAt = wl.ExpiresAt.UTC()
+			r.QuasarCert = wl.QuasarCert
+			if healthy {
+				p.mu.Lock()
+				p.lastLease[w.Name] = wl
+				p.mu.Unlock()
+				// Advance epoch fence on connection tracker (closes stale epoch sockets).
+				p.tracker.AdvanceEpoch(w.Name, wl.Epoch)
+				r.Backends = []Backend{{
+					NodeID:  wl.Node,
+					Address: targetAddr,
+					Healthy: true,
+					Weight:  1,
+				}}
+			} else {
+				failClosed("active lease holder failed live probe")
+				return
+			}
+			setRoute(r)
+		})
 	}
+	alive := probePools(pools)
+	pass.Wait()
 
-	for _, pl := range pools {
+	for i, pl := range pools {
 		r := Route{
 			Name:       pl.Name,
 			Protocol:   pl.Protocol,
 			Mode:       ModeHealthyPool,
 			EntryPoint: pl.EntryPoint,
 		}
-		probe := pl.Probe
-		if probe == nil {
-			probe = func(string) bool { return true }
-		}
 		seen := make(map[string]struct{})
 		// Local-first affinity for read replicas / low-latency local services.
-		if pl.LocalMember != nil && pl.LocalMember.Addr != "" && probe(pl.LocalMember.Addr) {
+		if pl.LocalMember != nil && pl.LocalMember.Addr != "" && alive[i][pl.LocalMember.Addr] {
 			r.Backends = append(r.Backends, Backend{
 				NodeID:  pl.LocalMember.ID,
 				Address: pl.LocalMember.Addr,
@@ -515,7 +558,7 @@ func (p *DynamicProvider) Reconcile(ctx context.Context) Snapshot {
 				if _, dup := seen[m.Addr]; dup {
 					continue
 				}
-				if probe(m.Addr) {
+				if alive[i][m.Addr] {
 					r.Backends = append(r.Backends, Backend{
 						NodeID:  m.ID,
 						Address: m.Addr,
