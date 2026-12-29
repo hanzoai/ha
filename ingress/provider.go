@@ -102,7 +102,9 @@ type PinnedWriterSpec struct {
 	// and QCTypeLeaseGrant).
 	Authority *quasarha.Authority
 	// Optional probe to verify the active lease holder's socket is accepting traffic.
-	Probe ProbeFunc
+	Probe   ProbeFunc
+	tcpDial func(context.Context, string) error
+	tcpRead chan struct{}
 }
 
 // PoolSpec defines a healthy-pool route (e.g. PG18 read replicas, Hanzo S3,
@@ -430,6 +432,7 @@ func (p *DynamicProvider) Reconcile(ctx context.Context) Snapshot {
 			}
 
 			var wl lease.WriterLease
+			var observed lease.Record
 			if w.Store != nil {
 				// Read-only observer path: NEVER mutates or claims a writer lease.
 				rec, err := getLease(w.Store, leaseKey)
@@ -454,6 +457,7 @@ func (p *DynamicProvider) Reconcile(ctx context.Context) Snapshot {
 						failClosed("no active writer lease")
 						return
 					}
+					observed = rec
 					wl = rec.Lease
 					if wl.Key == "" {
 						wl.Key = leaseKey
@@ -503,7 +507,9 @@ func (p *DynamicProvider) Reconcile(ctx context.Context) Snapshot {
 			}
 
 			healthy := true
-			if w.Probe != nil {
+			if w.tcpDial != nil {
+				healthy = p.probeWriterTCP(ctx, w, targetAddr, wl, observed)
+			} else if w.Probe != nil {
 				healthy = w.Probe(targetAddr)
 			}
 			r.WriterEpoch = wl.Epoch
