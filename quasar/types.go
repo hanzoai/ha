@@ -6,9 +6,9 @@
 // Package quasar implements Hanzo HA's unified native Lux Quasar post-quantum
 // consensus engine (Quasar) and StateMachine abstraction.
 //
-// All protocol frontends (ZooKeeper :9181 wire adaptor, Raft drop-in adaptor,
-// and Lease/Fence coordinators for sql, kv, s3, pubsub, git, datastore, zt,
-// cd, and bridge) share ONE verified consensus core:
+// All protocol frontends (ZooKeeper :9181 wire adaptor and Lease/Fence
+// coordinators for sql, kv, s3, pubsub, git, datastore, zt, cd, and bridge)
+// share ONE verified consensus core:
 //   - Dual-layer post-quantum finality (BLS-12-381 aggregate + FIPS 204 ML-DSA-65)
 //   - Pure-PQ mTLS 1.3 ZAP transport (ML-KEM-1024 + ML-DSA-65, lux.network/zap v1.2.14)
 //   - Adaptive group-commit batching with zero-copy binary framing and pooled buffers
@@ -289,7 +289,7 @@ type CommittedEntry struct {
 }
 
 // StateMachine is the minimal deterministic interface implemented by every thin
-// protocol frontend (ZooKeeper tree, Raft FSM adaptor, Lease/Fence store, etc.)
+// protocol frontend (ZooKeeper tree, Lease/Fence store, etc.)
 // running atop the single unified Quasar core.
 //
 // All invocations of Apply, Snapshot, and Restore are serialized by Quasar

@@ -93,7 +93,7 @@ type StatusSnapshot struct {
 
 // treeStateMachine adapts ZooKeeper's deterministic Tree onto quasar.StateMachine
 // and quasar.BatchStateMachine so quasarkeeper shares ONE verified consensus core
-// with Raft and Lease/Fence adaptors.
+// with Lease/Fence adaptors.
 type treeStateMachine struct {
 	tree    *Tree
 	watches *watchManager

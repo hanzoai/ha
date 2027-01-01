@@ -16,20 +16,15 @@ import (
 	"log/slog"
 	"net"
 	"os"
-	"path/filepath"
 	"runtime"
 	"sort"
 	"sync"
 	"testing"
 	"time"
 
-	hraft "github.com/hashicorp/raft"
-	raftboltdb "github.com/hashicorp/raft-boltdb/v2"
-
 	"hanzo.ai/ha/quasar"
 	"hanzo.ai/ha/quasarha"
 	"hanzo.ai/ha/quasarkeeper"
-	qraft "hanzo.ai/ha/raft"
 )
 
 // --- Shared KV StateMachine (Unified Native Quasar) ---
@@ -149,135 +144,6 @@ func makeKVPayload(key string, val []byte) []byte {
 	return b
 }
 
-// --- Shared KV FSM for Raft-over-Quasar and Classical hashicorp/raft ---
-
-type qRaftKVFSM struct {
-	mu sync.RWMutex
-	kv map[string][]byte
-}
-
-func newQRaftKVFSM() *qRaftKVFSM { return &qRaftKVFSM{kv: make(map[string][]byte, 1024)} }
-
-func (f *qRaftKVFSM) applyBytes(payload []byte) any {
-	if len(payload) < 4 {
-		return nil
-	}
-	if payload[0] == 0xFF && len(payload) >= 5 {
-		n := int(binary.BigEndian.Uint32(payload[1:5]))
-		off := 5
-		f.mu.Lock()
-		for i := 0; i < n && off+4 <= len(payload); i++ {
-			sz := int(binary.BigEndian.Uint32(payload[off : off+4]))
-			off += 4
-			if off+sz > len(payload) {
-				break
-			}
-			item := payload[off : off+sz]
-			off += sz
-			if len(item) >= 4 {
-				kl := int(binary.BigEndian.Uint32(item[0:4]))
-				if 4+kl <= len(item) {
-					f.kv[string(item[4:4+kl])] = append([]byte(nil), item[4+kl:]...)
-				}
-			}
-		}
-		f.mu.Unlock()
-		return nil
-	}
-	klen := int(binary.BigEndian.Uint32(payload[0:4]))
-	if 4+klen > len(payload) {
-		return nil
-	}
-	k := string(payload[4 : 4+klen])
-	v := append([]byte(nil), payload[4+klen:]...)
-	f.mu.Lock()
-	f.kv[k] = v
-	f.mu.Unlock()
-	return nil
-}
-
-func (f *qRaftKVFSM) Get(k string) ([]byte, bool) {
-	f.mu.RLock()
-	defer f.mu.RUnlock()
-	v, ok := f.kv[k]
-	return v, ok
-}
-
-func (f *qRaftKVFSM) Apply(l *qraft.Log) any { return f.applyBytes(l.Data) }
-
-type qSnap struct{ data []byte }
-
-func (s *qSnap) Persist(sink qraft.SnapshotSink) error {
-	if _, err := sink.Write(s.data); err != nil {
-		_ = sink.Cancel()
-		return err
-	}
-	return sink.Close()
-}
-func (s *qSnap) Release() {}
-
-func (f *qRaftKVFSM) Snapshot() (qraft.FSMSnapshot, error) {
-	f.mu.RLock()
-	raw, err := json.Marshal(f.kv)
-	f.mu.RUnlock()
-	return &qSnap{data: raw}, err
-}
-
-func (f *qRaftKVFSM) Restore(rc io.ReadCloser) error {
-	defer rc.Close()
-	raw, err := io.ReadAll(rc)
-	if err != nil {
-		return err
-	}
-	next := make(map[string][]byte)
-	if len(raw) > 0 {
-		_ = json.Unmarshal(raw, &next)
-	}
-	f.mu.Lock()
-	f.kv = next
-	f.mu.Unlock()
-	return nil
-}
-
-type hRaftKVFSM struct{ inner *qRaftKVFSM }
-
-func (f *hRaftKVFSM) Apply(l *hraft.Log) any { return f.inner.applyBytes(l.Data) }
-
-type hSnap struct{ data []byte }
-
-func (s *hSnap) Persist(sink hraft.SnapshotSink) error {
-	if _, err := sink.Write(s.data); err != nil {
-		_ = sink.Cancel()
-		return err
-	}
-	return sink.Close()
-}
-func (s *hSnap) Release() {}
-
-func (f *hRaftKVFSM) Snapshot() (hraft.FSMSnapshot, error) {
-	f.inner.mu.RLock()
-	raw, err := json.Marshal(f.inner.kv)
-	f.inner.mu.RUnlock()
-	return &hSnap{data: raw}, err
-}
-
-func (f *hRaftKVFSM) Restore(rc io.ReadCloser) error { return f.inner.Restore(rc) }
-
-func packClassicalBatch(items [][]byte) []byte {
-	total := 5
-	for _, it := range items {
-		total += 4 + len(it)
-	}
-	buf := make([]byte, 0, total)
-	buf = append(buf, 0xFF)
-	buf = binary.BigEndian.AppendUint32(buf, uint32(len(items)))
-	for _, it := range items {
-		buf = binary.BigEndian.AppendUint32(buf, uint32(len(it)))
-		buf = append(buf, it...)
-	}
-	return buf
-}
-
 // --- Cluster builders ---
 
 func reservePort(tb testing.TB) string {
@@ -362,80 +228,6 @@ func startNativeQuasarCluster(tb testing.TB, walDir bool) ([]*quasar.Quasar, []*
 		}
 	}
 	return nodes, sms, addrs, pki
-}
-
-func startRaftOverQuasarCluster(tb testing.TB, walDir bool) ([]*qraft.Node, []*qRaftKVFSM) {
-	tb.Helper()
-	ids := []string{"rq-0", "rq-1", "rq-2"}
-	pki, err := quasar.GeneratePurePQClusterPKI(ids, "")
-	if err != nil {
-		tb.Fatal(err)
-	}
-	addrs := make([]string, 3)
-	kps := make([]*quasar.ValidatorKeyPair, 3)
-	vals := make([]quasar.ValidatorIdentity, 3)
-	for i, id := range ids {
-		addrs[i] = reservePort(tb)
-		kp, err := quasar.GenerateValidatorKeyPair(id, addrs[i])
-		if err != nil {
-			tb.Fatal(err)
-		}
-		kps[i] = kp
-		vals[i] = kp.Identity()
-	}
-
-	nodes := make([]*qraft.Node, 3)
-	fsms := make([]*qRaftKVFSM, 3)
-	for i, id := range ids {
-		tlsCfg, err := pki.NodeTLSConfig(id)
-		if err != nil {
-			tb.Fatal(err)
-		}
-		dir := ""
-		if walDir {
-			dir = tb.TempDir()
-		}
-		fsms[i] = newQRaftKVFSM()
-		n, err := qraft.NewNode(qraft.Config{
-			FSM: fsms[i],
-			Engine: quasar.Config{
-				NodeID:            id,
-				ZAPAddr:           addrs[i],
-				Domain:            quasarha.DomainPubSub,
-				AnchorChainID:     quasar.HanzoNetworkChainID,
-				Keys:              kps[i],
-				Validators:        vals,
-				TLSConfig:         tlsCfg,
-				PurePQ:            true,
-				DataDir:           dir,
-				HeartbeatInterval: 80 * time.Millisecond,
-				ElectionTimeout:   350 * time.Millisecond,
-				Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
-			},
-		})
-		if err != nil {
-			tb.Fatal(err)
-		}
-		if err := n.Start(); err != nil {
-			tb.Fatal(err)
-		}
-		nodes[i] = n
-	}
-	tb.Cleanup(func() {
-		for _, n := range nodes {
-			if n != nil {
-				_ = n.Shutdown()
-			}
-		}
-	})
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	for _, n := range nodes {
-		if _, err := n.WaitForLeader(ctx); err != nil {
-			tb.Fatal(err)
-		}
-	}
-	return nodes, fsms
 }
 
 func startZKOverQuasarCluster(tb testing.TB, walDir bool) []*quasarkeeper.Server {
@@ -639,86 +431,6 @@ func (c *zkWireClient) Get(path string) error {
 	return c.roundTrip(buf.Bytes())
 }
 
-func startClassicalRaftCluster(tb testing.TB) ([]*hraft.Raft, []*hRaftKVFSM, []*hraft.NetworkTransport) {
-	tb.Helper()
-	ids := []string{"hr-0", "hr-1", "hr-2"}
-	nodes := make([]*hraft.Raft, 3)
-	fsms := make([]*hRaftKVFSM, 3)
-	transports := make([]*hraft.NetworkTransport, 3)
-	servers := make([]hraft.Server, 3)
-	stores := make([]*raftboltdb.BoltStore, 3)
-
-	for i, id := range ids {
-		dir := tb.TempDir()
-		cfg := hraft.DefaultConfig()
-		cfg.LocalID = hraft.ServerID(id)
-		cfg.HeartbeatTimeout = 120 * time.Millisecond
-		cfg.ElectionTimeout = 250 * time.Millisecond
-		cfg.LeaderLeaseTimeout = 100 * time.Millisecond
-		cfg.CommitTimeout = 10 * time.Millisecond
-		cfg.LogOutput = io.Discard
-
-		trans, err := hraft.NewTCPTransport("127.0.0.1:0", nil, 3, 2*time.Second, io.Discard)
-		if err != nil {
-			tb.Fatal(err)
-		}
-		transports[i] = trans
-		servers[i] = hraft.Server{ID: cfg.LocalID, Address: trans.LocalAddr()}
-
-		boltStore, err := raftboltdb.NewBoltStore(filepath.Join(dir, "raft.db"))
-		if err != nil {
-			tb.Fatal(err)
-		}
-		stores[i] = boltStore
-		snaps, err := hraft.NewFileSnapshotStore(dir, 2, io.Discard)
-		if err != nil {
-			tb.Fatal(err)
-		}
-		fsms[i] = &hRaftKVFSM{inner: newQRaftKVFSM()}
-		r, err := hraft.NewRaft(cfg, fsms[i], boltStore, boltStore, snaps, trans)
-		if err != nil {
-			tb.Fatal(err)
-		}
-		nodes[i] = r
-	}
-
-	if err := nodes[0].BootstrapCluster(hraft.Configuration{Servers: servers}).Error(); err != nil {
-		tb.Fatal(err)
-	}
-	tb.Cleanup(func() {
-		for i := range nodes {
-			if nodes[i] != nil {
-				_ = nodes[i].Shutdown().Error()
-			}
-			if transports[i] != nil {
-				_ = transports[i].Close()
-			}
-			if stores[i] != nil {
-				_ = stores[i].Close()
-			}
-		}
-	})
-
-	deadline := time.Now().Add(10 * time.Second)
-	for {
-		leaderFound := false
-		for _, r := range nodes {
-			if r.State() == hraft.Leader {
-				leaderFound = true
-				break
-			}
-		}
-		if leaderFound {
-			break
-		}
-		if time.Now().After(deadline) {
-			tb.Fatal("hashicorp/raft failed to elect leader")
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	return nodes, fsms, transports
-}
-
 // --- Standard Go Benchmarks (-bench -benchmem) ---
 
 var benchVal64 = bytes.Repeat([]byte("q"), 64)
@@ -879,63 +591,6 @@ func BenchmarkWrite_Batch64_NativePipelinedZAP(b *testing.B) {
 	}
 }
 
-func BenchmarkWrite_Batch1_RaftAdaptorQuasar(b *testing.B) {
-	nodes, _ := startRaftOverQuasarCluster(b, true)
-	leader := nodes[0]
-	for _, n := range nodes {
-		if n.State() == qraft.Leader {
-			leader = n
-		}
-	}
-	payload := makeKVPayload("bench/k0", benchVal64)
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		if err := leader.Apply(payload, 5*time.Second).Error(); err != nil {
-			b.Fatal(err)
-		}
-	}
-}
-
-func BenchmarkWrite_Batch16_RaftAdaptorQuasar(b *testing.B) {
-	nodes, _ := startRaftOverQuasarCluster(b, true)
-	leader := nodes[0]
-	for _, n := range nodes {
-		if n.State() == qraft.Leader {
-			leader = n
-		}
-	}
-	batch := make([][]byte, 16)
-	for i := range batch {
-		batch[i] = makeKVPayload(fmt.Sprintf("bench/b16-%d", i), benchVal64)
-	}
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		if _, err := leader.ApplyBatch(batch, 5*time.Second); err != nil {
-			b.Fatal(err)
-		}
-	}
-}
-
-func BenchmarkWrite_Batch64_RaftAdaptorQuasar(b *testing.B) {
-	nodes, _ := startRaftOverQuasarCluster(b, true)
-	leader := nodes[0]
-	for _, n := range nodes {
-		if n.State() == qraft.Leader {
-			leader = n
-		}
-	}
-	batch := make([][]byte, 64)
-	for i := range batch {
-		batch[i] = makeKVPayload(fmt.Sprintf("bench/b64-%d", i), benchVal64)
-	}
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		if _, err := leader.ApplyBatch(batch, 5*time.Second); err != nil {
-			b.Fatal(err)
-		}
-	}
-}
-
 func BenchmarkWrite_Batch1_ZooKeeperAdaptorQuasar(b *testing.B) {
 	srvs := startZKOverQuasarCluster(b, true)
 	leader := srvs[0]
@@ -1004,65 +659,6 @@ func BenchmarkWrite_Batch64_ZooKeeperAdaptorQuasar(b *testing.B) {
 	}
 }
 
-func BenchmarkWrite_Batch1_ClassicalRaft(b *testing.B) {
-	nodes, _, _ := startClassicalRaftCluster(b)
-	leader := nodes[0]
-	for _, n := range nodes {
-		if n.State() == hraft.Leader {
-			leader = n
-		}
-	}
-	payload := makeKVPayload("bench/k0", benchVal64)
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		if err := leader.Apply(payload, 5*time.Second).Error(); err != nil {
-			b.Fatal(err)
-		}
-	}
-}
-
-func BenchmarkWrite_Batch16_ClassicalRaft(b *testing.B) {
-	nodes, _, _ := startClassicalRaftCluster(b)
-	leader := nodes[0]
-	for _, n := range nodes {
-		if n.State() == hraft.Leader {
-			leader = n
-		}
-	}
-	items := make([][]byte, 16)
-	for i := range items {
-		items[i] = makeKVPayload(fmt.Sprintf("bench/b16-%d", i), benchVal64)
-	}
-	packed := packClassicalBatch(items)
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		if err := leader.Apply(packed, 5*time.Second).Error(); err != nil {
-			b.Fatal(err)
-		}
-	}
-}
-
-func BenchmarkWrite_Batch64_ClassicalRaft(b *testing.B) {
-	nodes, _, _ := startClassicalRaftCluster(b)
-	leader := nodes[0]
-	for _, n := range nodes {
-		if n.State() == hraft.Leader {
-			leader = n
-		}
-	}
-	items := make([][]byte, 64)
-	for i := range items {
-		items[i] = makeKVPayload(fmt.Sprintf("bench/b64-%d", i), benchVal64)
-	}
-	packed := packClassicalBatch(items)
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		if err := leader.Apply(packed, 5*time.Second).Error(); err != nil {
-			b.Fatal(err)
-		}
-	}
-}
-
 func BenchmarkLinearizableRead_Follower_NativeQuasar(b *testing.B) {
 	nodes, sms, _, _ := startNativeQuasarCluster(b, false)
 	var leader, follower *quasar.Quasar
@@ -1119,28 +715,6 @@ func BenchmarkLinearizableRead_Follower_NativePipelinedZAP(b *testing.B) {
 	}
 }
 
-func BenchmarkLinearizableRead_Follower_RaftAdaptorQuasar(b *testing.B) {
-	nodes, fsms := startRaftOverQuasarCluster(b, false)
-	var leader, follower *qraft.Node
-	var followerFSM *qRaftKVFSM
-	for i, n := range nodes {
-		if n.State() == qraft.Leader {
-			leader = n
-		} else {
-			follower = n
-			followerFSM = fsms[i]
-		}
-	}
-	_ = leader.Apply(makeKVPayload("read/k", benchVal64), 5*time.Second).Error()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		if err := follower.Barrier(5 * time.Second).Error(); err != nil {
-			b.Fatal(err)
-		}
-		_, _ = followerFSM.Get("read/k")
-	}
-}
-
 func BenchmarkLinearizableRead_Follower_ZooKeeperAdaptorQuasar(b *testing.B) {
 	srvs := startZKOverQuasarCluster(b, false)
 	var leader, follower *quasarkeeper.Server
@@ -1161,26 +735,6 @@ func BenchmarkLinearizableRead_Follower_ZooKeeperAdaptorQuasar(b *testing.B) {
 		if err := fcli.Get("/readk"); err != nil {
 			b.Fatal(err)
 		}
-	}
-}
-
-func BenchmarkLinearizableRead_Leader_ClassicalRaft(b *testing.B) {
-	nodes, fsms, _ := startClassicalRaftCluster(b)
-	var leader *hraft.Raft
-	var leaderFSM *hRaftKVFSM
-	for i, n := range nodes {
-		if n.State() == hraft.Leader {
-			leader = n
-			leaderFSM = fsms[i]
-		}
-	}
-	_ = leader.Apply(makeKVPayload("read/k", benchVal64), 5*time.Second).Error()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		if err := leader.VerifyLeader().Error(); err != nil {
-			b.Fatal(err)
-		}
-		_, _ = leaderFSM.inner.Get("read/k")
 	}
 }
 
@@ -1476,81 +1030,7 @@ func TestFullBenchmarkReport(t *testing.T) {
 		})
 	}
 
-	// 3. Raft Drop-In Adaptor over Quasar
-	{
-		baseHeap := currentHeapMiB()
-		nodes, fsms := startRaftOverQuasarCluster(t, true)
-		var leader, follower *qraft.Node
-		var leaderIdx, followerIdx int
-		for i, n := range nodes {
-			if n.State() == qraft.Leader {
-				leader = n
-				leaderIdx = i
-			} else {
-				follower = n
-				followerIdx = i
-			}
-		}
-		p1 := makeKVPayload("rep/k0", benchVal64)
-		b16 := make([][]byte, 16)
-		for i := range b16 {
-			b16[i] = makeKVPayload(fmt.Sprintf("rep/b16-%d", i), benchVal64)
-		}
-		b64 := make([][]byte, 64)
-		for i := range b64 {
-			b64[i] = makeKVPayload(fmt.Sprintf("rep/b64-%d", i), benchVal64)
-		}
-		for i := 0; i < 10; i++ {
-			_ = leader.Apply(p1, 5*time.Second).Error()
-		}
-
-		w1 := measureOps(150, 1, func(_ int) error { return leader.Apply(p1, 5*time.Second).Error() })
-		w16 := measureOps(100, 16, func(_ int) error { _, err := leader.ApplyBatch(b16, 5*time.Second); return err })
-		w64 := measureOps(60, 64, func(_ int) error { _, err := leader.ApplyBatch(b64, 5*time.Second); return err })
-		rl := measureOps(500, 1, func(_ int) error {
-			if err := leader.Barrier(5 * time.Second).Error(); err != nil {
-				return err
-			}
-			_, _ = fsms[leaderIdx].Get("rep/k0")
-			return nil
-		})
-		rf := measureOps(200, 1, func(_ int) error {
-			if err := follower.Barrier(5 * time.Second).Error(); err != nil {
-				return err
-			}
-			_, _ = fsms[followerIdx].Get("rep/k0")
-			return nil
-		})
-		heapDelta := currentHeapMiB() - baseHeap
-		if heapDelta < 0 {
-			heapDelta = currentHeapMiB()
-		}
-
-		tFail := time.Now()
-		_ = leader.Shutdown()
-		nodes[leaderIdx] = nil
-		for {
-			if err := follower.Apply(makeKVPayload("rep/post-fail", benchVal64), 2*time.Second).Error(); err == nil {
-				break
-			}
-			time.Sleep(10 * time.Millisecond)
-		}
-		failMs := float64(time.Since(tFail).Microseconds()) / 1000.0
-
-		reports = append(reports, systemBenchReport{
-			System:              "Raft Drop-In Adaptor (over Quasar)",
-			Crypto:              "Pure-PQ ML-KEM-1024 ZAP + BLS-12-381 + FIPS 204 ML-DSA-65",
-			WriteBatch1:         w1,
-			WriteBatch16:        w16,
-			WriteBatch64:        w64,
-			ReadLeader:          rl,
-			ReadFollower:        rf,
-			LeaderFailoverMs:    failMs,
-			ClusterHeapAllocMiB: heapDelta,
-		})
-	}
-
-	// 4. ZooKeeper Wire Adaptor (:9181) over Quasar
+	// 3. ZooKeeper Wire Adaptor (:9181) over Quasar
 	{
 		baseHeap := currentHeapMiB()
 		srvs := startZKOverQuasarCluster(t, true)
@@ -1608,91 +1088,6 @@ func TestFullBenchmarkReport(t *testing.T) {
 		reports = append(reports, systemBenchReport{
 			System:              "ZooKeeper Wire Adaptor (:9181 over Quasar)",
 			Crypto:              "Pure-PQ ML-KEM-1024 ZAP + BLS-12-381 + FIPS 204 ML-DSA-65",
-			WriteBatch1:         w1,
-			WriteBatch16:        w16,
-			WriteBatch64:        w64,
-			ReadLeader:          rl,
-			ReadFollower:        rf,
-			LeaderFailoverMs:    failMs,
-			ClusterHeapAllocMiB: heapDelta,
-		})
-	}
-
-	// 5. Classical Raft Reference (hashicorp/raft v1.7.0 + BoltDB over TCP)
-	{
-		baseHeap := currentHeapMiB()
-		nodes, fsms, _ := startClassicalRaftCluster(t)
-		var leader, follower *hraft.Raft
-		var leaderIdx int
-		for i, n := range nodes {
-			if n.State() == hraft.Leader {
-				leader = n
-				leaderIdx = i
-			} else {
-				follower = n
-			}
-		}
-		p1 := makeKVPayload("rep/k0", benchVal64)
-		items16 := make([][]byte, 16)
-		for i := range items16 {
-			items16[i] = makeKVPayload(fmt.Sprintf("rep/b16-%d", i), benchVal64)
-		}
-		b16 := packClassicalBatch(items16)
-		items64 := make([][]byte, 64)
-		for i := range items64 {
-			items64[i] = makeKVPayload(fmt.Sprintf("rep/b64-%d", i), benchVal64)
-		}
-		b64 := packClassicalBatch(items64)
-		for i := 0; i < 10; i++ {
-			_ = leader.Apply(p1, 5*time.Second).Error()
-		}
-
-		w1 := measureOps(150, 1, func(_ int) error { return leader.Apply(p1, 5*time.Second).Error() })
-		w16 := measureOps(100, 16, func(_ int) error { return leader.Apply(b16, 5*time.Second).Error() })
-		w64 := measureOps(60, 64, func(_ int) error { return leader.Apply(b64, 5*time.Second).Error() })
-		rl := measureOps(500, 1, func(_ int) error {
-			if err := leader.VerifyLeader().Error(); err != nil {
-				return err
-			}
-			_, _ = fsms[leaderIdx].inner.Get("rep/k0")
-			return nil
-		})
-		rf := measureOps(200, 1, func(_ int) error {
-			if err := leader.Barrier(5 * time.Second).Error(); err != nil {
-				return err
-			}
-			_, _ = fsms[leaderIdx].inner.Get("rep/k0")
-			return nil
-		})
-		heapDelta := currentHeapMiB() - baseHeap
-		if heapDelta < 0 {
-			heapDelta = currentHeapMiB()
-		}
-
-		tFail := time.Now()
-		_ = leader.Shutdown().Error()
-		nodes[leaderIdx] = nil
-		for {
-			var newL *hraft.Raft
-			for _, n := range nodes {
-				if n != nil && n.State() == hraft.Leader {
-					newL = n
-					break
-				}
-			}
-			if newL != nil {
-				if err := newL.Apply(makeKVPayload("rep/post-fail", benchVal64), 2*time.Second).Error(); err == nil {
-					break
-				}
-			}
-			_ = follower
-			time.Sleep(10 * time.Millisecond)
-		}
-		failMs := float64(time.Since(tFail).Microseconds()) / 1000.0
-
-		reports = append(reports, systemBenchReport{
-			System:              "Classical Raft (hashicorp/raft v1.7.0 + BoltDB)",
-			Crypto:              "None (Unauthenticated TCP, Zero PQ Finality, Zero StateHash)",
 			WriteBatch1:         w1,
 			WriteBatch16:        w16,
 			WriteBatch64:        w64,
